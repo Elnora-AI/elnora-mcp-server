@@ -67,7 +67,8 @@
     "vite": ">=8.0.5",
     "esbuild": "0.28.1",
     "source-map-js": ">=1.2.2",
-    "proxy-addr": ">=2.0.8"
+    "proxy-addr": ">=2.0.8",
+    "cross-spawn": "^7.1.0"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
