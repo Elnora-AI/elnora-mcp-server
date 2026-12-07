@@ -5,6 +5,15 @@ All notable changes to the Elnora MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.8.12](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.11...mcp-server-v1.8.12) (2026-12-07)
+
+
+### Bug Fixes
+
+* **deps:** bump cross-spawn from 7.0.6 to 7.1.2 ([#448](https://github.com/Elnora-AI/elnora-mcp-server/issues/448)) ([e372057](https://github.com/Elnora-AI/elnora-mcp-server/commit/e37205767e4711fdbc66f3dd713e9e2c035a2d00))
+* **docker:** bump base image ([#440](https://github.com/Elnora-AI/elnora-mcp-server/issues/440)) ([4fc483f](https://github.com/Elnora-AI/elnora-mcp-server/commit/4fc483f2dbb293d02fe7bbddbed62081ce4c76d2))
+* **docker:** bump base image ([#452](https://github.com/Elnora-AI/elnora-mcp-server/issues/452)) ([69c19e5](https://github.com/Elnora-AI/elnora-mcp-server/commit/69c19e5482b425a37ec39cc47b1586cd199e3532))
+
 ## [1.8.11](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.10...mcp-server-v1.8.11) (2026-11-23)
 
 
