@@ -5,9 +5,17 @@ on:
     types: [published]
   workflow_dispatch:
 
+# Only the deploy job can request a cloud token. It runs in the production
+# environment and installs nothing with npm on the runner; dependency install
+# scripts and tests run in the test job, which has no token at all.
 permissions:
-  id-token: write
   contents: read
+
+# Deploys queue instead of interleaving: the last step compares what the
+# service runs with the revision this run registered.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
 
 env:
   AWS_REGION: us-east-1
@@ -16,26 +24,13 @@ env:
   AWS_ROLE_ARN: arn:aws:iam::551507900153:role/elnora-github-actions-deploy-mcp
 
 jobs:
-  deploy:
-    name: Deploy MCP Server
-    # Pinned, not ubuntu-latest: ubuntu-latest moves to Ubuntu 26.04 in Oct-Nov
-    # 2026 (actions/runner-images#14748), which ships a new major Docker version.
-    # Unpin once the image build and push are verified on ubuntu-26.04.
+  test:
+    name: Build and test
     runs-on: ubuntu-24.04
-    env:
-      RELEASE_TAG: ${{ github.event.release.tag_name }}
-      EVENT_NAME: ${{ github.event_name }}
     steps:
       - uses: actions/checkout@v6
-      - name: Guard manual dispatch to main branch
-        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
-        run: |
-          echo "::error::Manual deploy is only allowed from the main branch"
-          exit 1
-      - uses: aws-actions/configure-aws-credentials@v6
         with:
-          role-to-assume: ${{ env.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version-file: .nvmrc
@@ -43,7 +38,32 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
-      - uses: aws-actions/amazon-ecr-login@v2
+
+  deploy:
+    name: Deploy MCP Server
+    needs: test
+    # Pinned, not ubuntu-latest: ubuntu-latest moves to Ubuntu 26.04 in Oct-Nov
+    # 2026 (actions/runner-images#14748), which ships a new major Docker version.
+    # Unpin once the image build and push are verified on ubuntu-26.04.
+    runs-on: ubuntu-24.04
+    environment: production
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      EVENT_NAME: ${{ github.event_name }}
+    steps:
+      # Every action in this job can mint the cloud token, so each is pinned to
+      # a commit, not a tag that can be moved.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Guard manual dispatch to main branch
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Manual deploy is only allowed from the main branch"
+          exit 1
       - name: Resolve image tag
         id: tag
         run: |
@@ -53,17 +73,29 @@ jobs:
             echo "version=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
           fi
       - name: Validate image tag
+        env:
+          IMAGE_TAG: ${{ steps.tag.outputs.version }}
         run: |
-          if [ -z "${{ steps.tag.outputs.version }}" ]; then
-            echo "::error::Image tag is empty — aborting deploy"
+          if ! [[ "$IMAGE_TAG" =~ ^(mcp-server-v[0-9]+\.[0-9]+\.[0-9]+|[0-9a-f]{7,40})$ ]]; then
+            echo "::error::Image tag must be mcp-server-vX.Y.Z (release) or a commit SHA (manual run) — aborting deploy"
             exit 1
           fi
-      - name: Build and push Docker image
+      # Built before any cloud credentials exist in this job. The Dockerfile
+      # installs with --ignore-scripts.
+      - name: Build Docker image
+        env:
+          IMAGE_TAG: ${{ steps.tag.outputs.version }}
+        run: docker build -t "$AWS_ECR_REGISTRY/elnora-mcp-server:$IMAGE_TAG" .
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+      - name: Push Docker image
         env:
           IMAGE_TAG: ${{ steps.tag.outputs.version }}
         run: |
           IMAGE="$AWS_ECR_REGISTRY/elnora-mcp-server"
-          docker build -t "$IMAGE:$IMAGE_TAG" .
           docker push "$IMAGE:$IMAGE_TAG"
           if [ "$EVENT_NAME" = "release" ]; then
             docker tag "$IMAGE:$IMAGE_TAG" "$IMAGE:latest"
@@ -127,3 +159,20 @@ jobs:
             --cluster "$AWS_CLUSTER" \
             --services mcp-server \
             --region "$AWS_REGION"
+      # The waiter also succeeds after the circuit breaker rolls a failed
+      # deployment back to the previous revision. Fail unless the new one runs.
+      - name: Confirm the new revision is running
+        env:
+          TASK_DEF_ARN: ${{ steps.register.outputs.arn }}
+        run: |
+          PRIMARY=$(aws ecs describe-services \
+            --cluster "$AWS_CLUSTER" \
+            --services mcp-server \
+            --region "$AWS_REGION" \
+            --query "services[0].deployments[?status=='PRIMARY'] | [0].taskDefinition" \
+            --output text)
+          if [ "$PRIMARY" != "$TASK_DEF_ARN" ]; then
+            echo "::error::mcp-server is running $PRIMARY, not $TASK_DEF_ARN: the deployment failed and was rolled back"
+            exit 1
+          fi
+          echo "Running $PRIMARY"
