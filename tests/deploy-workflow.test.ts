@@ -177,8 +177,8 @@ describe("deploy workflow", () => {
     expect(header).toMatch(/^concurrency:\n {2}group: \S+\n {2}cancel-in-progress: false$/m);
   });
 
-  it("is the only workflow that names a GitHub environment", () => {
-    for (const file of readdirSync(WORKFLOWS).filter((f) => /\.ya?ml$/.test(f) && f !== "deploy.yml")) {
+  it("only lets deploy and npm publish name GitHub environments", () => {
+    for (const file of readdirSync(WORKFLOWS).filter((f) => /\.ya?ml$/.test(f) && !["deploy.yml", "publish.yml"].includes(f))) {
       expect(declaresEnvironment(read(file)), file).toBe(false);
     }
   });

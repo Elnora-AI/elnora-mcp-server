@@ -61,18 +61,19 @@ function sanitizeLogValue(value: string): string {
  * Keep keys and value types visible for debugging, but mask actual content
  * for fields that might contain user data.
  */
-const REDACT_CONTENT_KEYS = new Set(["content", "message", "description", "initial_message", "query"]);
-const REDACT_PII_KEYS = new Set(["email", "first_name", "last_name", "token", "platformToken", "platformRefreshToken", "refresh_token", "client_secret", "apiKey"]);
-const REDACT_ARRAY_KEYS = new Set(["file_ids", "context_file_ids", "scopes"]);
+const REDACT_CONTENT_KEYS = new Set(["content", "message", "description", "initialmessage", "query"]);
+const REDACT_PII_KEYS = new Set(["email", "firstname", "lastname", "token", "platformtoken", "platformrefreshtoken", "refreshtoken", "clientsecret", "apikey"]);
+const REDACT_ARRAY_KEYS = new Set(["fileids", "contextfileids", "scopes"]);
 
 function sanitizeParams(params: Record<string, unknown>): Record<string, unknown> {
   const sanitized: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(params)) {
-    if (REDACT_CONTENT_KEYS.has(key)) {
+    const normalizedKey = key.toLowerCase().replaceAll("_", "");
+    if (REDACT_CONTENT_KEYS.has(normalizedKey)) {
       sanitized[key] = typeof value === "string" ? `[${value.length} chars]` : typeof value;
-    } else if (REDACT_PII_KEYS.has(key)) {
+    } else if (REDACT_PII_KEYS.has(normalizedKey)) {
       sanitized[key] = "[REDACTED]";
-    } else if (REDACT_ARRAY_KEYS.has(key)) {
+    } else if (REDACT_ARRAY_KEYS.has(normalizedKey)) {
       sanitized[key] = Array.isArray(value) ? `[${value.length} items]` : typeof value;
     } else {
       sanitized[key] = value;

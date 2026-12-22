@@ -10,7 +10,7 @@ export class InMemoryTokenStore implements TokenStore {
   private tokenRecords = new Map<string, TokenRecord>();
   private refreshIndex = new Map<string, string>();
   private validationCache = new Map<string, number>();
-  private apiKeyValidations = new Map<string, { userId: string }>();
+  private apiKeyValidations = new Map<string, { userId: string } | null>();
 
   // --- Sessions ---
   async getSession(authCode: string): Promise<AuthorizationSession | undefined> {
@@ -96,11 +96,11 @@ export class InMemoryTokenStore implements TokenStore {
   }
 
   // --- API-key validation cache ---
-  async getApiKeyValidation(keyHash: string): Promise<{ userId: string } | undefined> {
+  async getApiKeyValidation(keyHash: string): Promise<{ userId: string } | null | undefined> {
     return this.apiKeyValidations.get(keyHash);
   }
 
-  async setApiKeyValidation(keyHash: string, data: { userId: string }, ttlSeconds: number): Promise<void> {
+  async setApiKeyValidation(keyHash: string, data: { userId: string } | null, ttlSeconds: number): Promise<void> {
     this.apiKeyValidations.set(keyHash, data);
     setTimeout(() => this.apiKeyValidations.delete(keyHash), ttlSeconds * 1000).unref();
   }

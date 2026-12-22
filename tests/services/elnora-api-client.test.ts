@@ -59,6 +59,14 @@ describe("ElnoraApiClient", () => {
     });
   });
 
+  it.each(["get", "post", "put", "patch", "del"] as const)("rejects invalid paths before %s dispatch", async (method) => {
+    const client = new ElnoraApiClient({ apiUrl: "https://platform.elnora.ai/api/v1" }, "test");
+    for (const path of ["", "/items/..", "/items/%2e", "/items/%2F", "/items/%5C", "/items?limit=1", "/items#top", "/items/a b"]) {
+      await expect(client[method](path)).rejects.toThrow("Invalid Platform API path.");
+    }
+    for (const mock of [mockGet, mockPost, mockPut, mockDelete]) expect(mock).not.toHaveBeenCalled();
+  });
+
   describe("redirects", () => {
     function beforeRedirect(): (options: Record<string, unknown>) => void {
       new ElnoraApiClient({ apiUrl: "https://platform.elnora.ai/api/v1" }, { apiKey: "elnora_live_abc123xyz" });

@@ -133,18 +133,18 @@ export class RedisTokenStore implements TokenStore {
   }
 
   // --- API-key validation cache ---
-  async getApiKeyValidation(keyHash: string): Promise<{ userId: string } | undefined> {
+  async getApiKeyValidation(keyHash: string): Promise<{ userId: string } | null | undefined> {
     const data = await this.redis.get(`${PREFIX_APIKEY_VCACHE}${keyHash}`);
     if (!data) return undefined;
     try {
-      return JSON.parse(data) as { userId: string };
+      return JSON.parse(data) as { userId: string } | null;
     } catch {
       // Malformed cache entry — ignore and force re-validation.
       return undefined;
     }
   }
 
-  async setApiKeyValidation(keyHash: string, data: { userId: string }, ttlSeconds: number): Promise<void> {
+  async setApiKeyValidation(keyHash: string, data: { userId: string } | null, ttlSeconds: number): Promise<void> {
     await this.redis.set(
       `${PREFIX_APIKEY_VCACHE}${keyHash}`,
       JSON.stringify(data),

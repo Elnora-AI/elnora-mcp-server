@@ -132,9 +132,17 @@ export class ElnoraApiClient {
     throw lastError;
   }
 
+  private validatePath(path: string): void {
+    if (!path.startsWith("/") || path.startsWith("//") || /[?#\\]|%2e|%2f|%5c/i.test(path) ||
+        new URL(path, this.originUrl).pathname !== path) {
+      throw new Error("Invalid Platform API path.");
+    }
+  }
+
   // --- Generic HTTP helpers (used by tools) ---
 
   async get<T = unknown>(path: string, params?: Record<string, string | number | undefined>): Promise<T> {
+    this.validatePath(path);
     const cleaned: Record<string, string | number> = {};
     if (params) {
       for (const [k, v] of Object.entries(params)) {
@@ -148,6 +156,7 @@ export class ElnoraApiClient {
   }
 
   async post<T = unknown>(path: string, body?: unknown, options?: { timeout?: number }): Promise<T> {
+    this.validatePath(path);
     return this.withRetry(async () => {
       const response = await this.client.post<T>(path, body, {
         ...options ? { timeout: options.timeout } : {},
@@ -158,6 +167,7 @@ export class ElnoraApiClient {
   }
 
   async put<T = unknown>(path: string, body?: unknown): Promise<T> {
+    this.validatePath(path);
     return this.withRetry(async () => {
       const response = await this.client.put<T>(path, body, { headers: this.orgHeaders });
       return response.data;
@@ -165,6 +175,7 @@ export class ElnoraApiClient {
   }
 
   async patch<T = unknown>(path: string, body?: unknown): Promise<T> {
+    this.validatePath(path);
     return this.withRetry(async () => {
       const response = await this.client.patch<T>(path, body, { headers: this.orgHeaders });
       return response.data;
@@ -172,6 +183,7 @@ export class ElnoraApiClient {
   }
 
   async del<T = unknown>(path: string): Promise<T> {
+    this.validatePath(path);
     return this.withRetry(async () => {
       const response = await this.client.delete<T>(path, { headers: this.orgHeaders });
       return response.data;

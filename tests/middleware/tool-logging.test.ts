@@ -55,6 +55,22 @@ describe("logToolInvocation", () => {
     spy.mockRestore();
   });
 
+  it("redacts normalized keys without changing the audit field names", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    logToolInvocation("test_tool", {
+      firstName: "Alice", lastName: "Smith", clientSecret: "example", API_KEY: "example",
+      initialMessage: "", contextFileIds: [],
+    }, "test-client", { success: false, durationMs: 0 });
+
+    const logged = JSON.parse(spy.mock.calls[0][0] as string);
+    expect(logged.params).toEqual({
+      firstName: "[REDACTED]", lastName: "[REDACTED]", clientSecret: "[REDACTED]", API_KEY: "[REDACTED]",
+      initialMessage: "[0 chars]", contextFileIds: "[0 items]",
+    });
+    spy.mockRestore();
+  });
+
   it("redacts array fields to count", () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -102,4 +118,3 @@ describe("logAuthEvent", () => {
     spy.mockRestore();
   });
 });
-

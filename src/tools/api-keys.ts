@@ -60,7 +60,7 @@ export function registerApiKeyTools(
       title: "elnora_api-keys_revoke",
       description: "Revoke an API key",
       inputSchema: {
-        keyId: z.string().min(1).max(255).describe("API key ID"),
+        keyId: z.string().uuid().describe("API key ID"),
 
         ...OUTPUT_OPTIONS_SCHEMA,
       },
@@ -68,7 +68,7 @@ export function registerApiKeyTools(
     },
     withGuard("elnora_api-keys_revoke", getContext, async ({ keyId }) => {
       try {
-        await getClient().del(`/api-keys/${keyId}`);
+        await getClient().del(`/api-keys/${encodeURIComponent(keyId)}`);
         return { content: [{ type: "text" as const, text: JSON.stringify({ revoked: true, keyId }) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };

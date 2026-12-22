@@ -52,7 +52,8 @@ describe("validateApiKey caching", () => {
     expect(result).toEqual({ userId: "7" });
   });
 
-  it("does not cache failed validations", async () => {
+  it("caches explicit invalid responses for 30 seconds", async () => {
+    const write = vi.spyOn(store, "setApiKeyValidation");
     vi.mocked(axios.post).mockResolvedValue({ data: { valid: false } });
 
     const first = await validateApiKey("elnora_live_bad", config, store);
@@ -60,7 +61,8 @@ describe("validateApiKey caching", () => {
 
     expect(first).toBeNull();
     expect(second).toBeNull();
-    expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith(expect.stringMatching(/^[0-9a-f]{64}$/), null, 30);
   });
 
   it("keys the cache by hashed key — the raw key is never stored", async () => {
@@ -90,9 +92,15 @@ describe("validateApiKey caching", () => {
     expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(1);
   });
 
-  it("returns null when the platform rejects the request", async () => {
-    vi.mocked(axios.post).mockRejectedValueOnce(new Error("platform offline"));
-    const result = await validateApiKey("elnora_live_testkey", config, store);
-    expect(result).toBeNull();
+  it.each([
+    new Error("platform offline"),
+    { response: { status: 503 } },
+    { response: { status: 401 } },
+  ])("does not cache Platform request failures (%j)", async (failure) => {
+    vi.mocked(axios.post).mockRejectedValueOnce(failure)
+      .mockResolvedValueOnce({ data: { valid: true, userId: "42" } });
+    expect(await validateApiKey("elnora_live_testkey", config, store)).toBeNull();
+    expect(await validateApiKey("elnora_live_testkey", config, store)).toEqual({ userId: "42" });
+    expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(2);
   });
 });

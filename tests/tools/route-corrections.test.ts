@@ -24,7 +24,29 @@ function makeServerWithSpyClient() {
 }
 
 const ORG_ID = "d1ff6d88-f3e6-465e-b1d6-89cd840b1dc5";
-const VERSION_ID = "abc-123";
+const VERSION_ID = "db025baa-3d6d-4c32-8e0b-b15bc1b827b7";
+const TOKEN = "a-_".repeat(14) + "A";
+
+describe("identifier schemas for Platform paths", () => {
+  it.each([
+    ["elnora_orgs_cancelInvite", "invitationId", VERSION_ID],
+    ["elnora_orgs_resendInvite", "invitationId", VERSION_ID],
+    ["elnora_orgs_invitationInfo", "token", TOKEN],
+    ["elnora_orgs_acceptInvite", "token", TOKEN],
+    ["elnora_api-keys_revoke", "keyId", VERSION_ID],
+    ["elnora_account_updateLegalDoc", "versionId", VERSION_ID],
+    ["elnora_account_deleteLegalDoc", "versionId", VERSION_ID],
+  ])("%s requires a valid %s", (name, field, value) => {
+    const server = createElnoraServer(() => { throw new Error("Context not needed for schema checks"); });
+    const tools = (server as unknown as {
+      _registeredTools: Record<string, { inputSchema: { shape: Record<string, { safeParse: (value: string) => { success: boolean } }> } }>;
+    })._registeredTools;
+    const schema = tools[name].inputSchema.shape[field];
+    expect(schema.safeParse(value).success).toBe(true);
+    expect(schema.safeParse("").success).toBe(false);
+    expect(schema.safeParse("not an identifier").success).toBe(false);
+  });
+});
 
 describe("route corrections (regression for 404/405 tool bugs)", () => {
   it("elnora_orgs_setDefault → PUT /organizations/{id}/set-default", async () => {

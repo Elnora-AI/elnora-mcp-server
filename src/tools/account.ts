@@ -189,7 +189,7 @@ export function registerAccountTools(
       title: "elnora_account_updateLegalDoc",
       description: "Update a legal document version (SystemAdmin only)",
       inputSchema: {
-        versionId: z.string().describe("Legal document version ID"),
+        versionId: z.string().uuid().describe("Legal document version ID"),
         content: z.string().optional().describe("Updated content"),
         effectiveDate: z.string().optional().describe("Updated effective date (ISO 8601)"),
 
@@ -205,7 +205,7 @@ export function registerAccountTools(
         if (Object.keys(body).length === 0) {
           return { content: [{ type: "text" as const, text: "Error: At least one of content or effectiveDate is required." }], isError: true };
         }
-        const result = await getClient().put(`/userAgreement/legalDocumentVersion/${versionId}`, body);
+        const result = await getClient().put(`/userAgreement/legalDocumentVersion/${encodeURIComponent(versionId)}`, body);
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
@@ -219,7 +219,7 @@ export function registerAccountTools(
       title: "elnora_account_deleteLegalDoc",
       description: "Delete a legal document version (SystemAdmin only)",
       inputSchema: {
-        versionId: z.string().describe("Legal document version ID"),
+        versionId: z.string().uuid().describe("Legal document version ID"),
         yes: z.boolean().optional().default(false).describe("Skip confirmation (required true for MCP)"),
 
         ...OUTPUT_OPTIONS_SCHEMA,
@@ -231,7 +231,7 @@ export function registerAccountTools(
         if (!yes) {
           return { content: [{ type: "text" as const, text: "Error: Legal doc deletion requires yes=true to confirm." }], isError: true };
         }
-        await getClient().del(`/userAgreement/legalDocumentVersion/${versionId}`);
+        await getClient().del(`/userAgreement/legalDocumentVersion/${encodeURIComponent(versionId)}`);
         return { content: [{ type: "text" as const, text: JSON.stringify({ deleted: true, versionId }) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };

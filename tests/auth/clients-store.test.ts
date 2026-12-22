@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { InMemoryClientsStore } from "../../src/auth/clients-store.js";
+import { InvalidClientMetadataError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 
 describe("InMemoryClientsStore", () => {
   it("returns undefined for unregistered client", () => {
@@ -19,6 +20,39 @@ describe("InMemoryClientsStore", () => {
     expect(registered.client_id_issued_at).toBeGreaterThan(0);
     expect(registered.client_secret_expires_at).toBeGreaterThan(registered.client_id_issued_at!);
     expect(registered.redirect_uris).toEqual(["http://localhost:3000/callback"]);
+  });
+
+  it("stores only bounded, supported client metadata", () => {
+    const store = new InMemoryClientsStore();
+    const metadata = {
+      redirect_uris: ["http://localhost/callback"],
+      client_name: "a".repeat(256),
+      grant_types: ["authorization_code"],
+      contacts: ["example@example.com"],
+      jwks: { keys: [] },
+      jwks_uri: "https://example.com/jwks",
+      software_statement: "statement",
+      extra: "value",
+    };
+    const registered = store.registerClient(metadata);
+    const stored = store.getClient(registered.client_id);
+    expect(stored).toMatchObject({ client_name: metadata.client_name, grant_types: metadata.grant_types });
+    for (const field of ["contacts", "jwks", "jwks_uri", "software_statement", "extra"]) {
+      expect(stored).not.toHaveProperty(field);
+    }
+  });
+
+  it.each([
+    { redirect_uris: [] },
+    { redirect_uris: Array(11).fill("http://localhost/callback") },
+    { redirect_uris: ["http://localhost/" + "a".repeat(2048)] },
+    { client_name: "a".repeat(257) },
+    { client_uri: "https://example.com/" + "a".repeat(2048) },
+    { response_types: Array(11).fill("code") },
+  ])("rejects out-of-bounds metadata with an OAuth error", (overrides) => {
+    const store = new InMemoryClientsStore();
+    expect(() => store.registerClient({ redirect_uris: ["http://localhost/callback"], ...overrides }))
+      .toThrow(InvalidClientMetadataError);
   });
 
   it("retrieves a registered client by ID", () => {

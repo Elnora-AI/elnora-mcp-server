@@ -6,6 +6,8 @@ import { handleApiError } from "../services/error-handler.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
+const invitationTokenSchema = z.string().length(43).regex(/^[A-Za-z0-9_-]+$/).describe("Invitation token");
+
 export function registerOrgTools(
   server: McpServer,
   getClient: () => ElnoraApiClient,
@@ -321,7 +323,7 @@ export function registerOrgTools(
       description: "Cancel a pending organization invitation",
       inputSchema: {
         orgId: z.string().uuid().describe("Organization UUID"),
-        invitationId: z.string().min(1).max(255).describe("Invitation ID"),
+        invitationId: z.string().uuid().describe("Invitation ID"),
 
         ...OUTPUT_OPTIONS_SCHEMA,
       },
@@ -329,7 +331,7 @@ export function registerOrgTools(
     },
     withGuard("elnora_orgs_cancelInvite", getContext, async ({ orgId, invitationId }) => {
       try {
-        await getClient().del(`/organizations/${orgId}/invitations/${invitationId}`);
+        await getClient().del(`/organizations/${encodeURIComponent(orgId)}/invitations/${encodeURIComponent(invitationId)}`);
         return { content: [{ type: "text" as const, text: JSON.stringify({ cancelled: true, invitationId }) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
@@ -344,7 +346,7 @@ export function registerOrgTools(
       description: "Resend an organization invitation email. Regenerates the token and extends the expiry by 7 days. Works on both pending and expired invitations, preserves the invitation ID.",
       inputSchema: {
         orgId: z.string().uuid().describe("Organization UUID"),
-        invitationId: z.string().min(1).max(255).describe("Invitation ID"),
+        invitationId: z.string().uuid().describe("Invitation ID"),
 
         ...OUTPUT_OPTIONS_SCHEMA,
       },
@@ -352,7 +354,7 @@ export function registerOrgTools(
     },
     withGuard("elnora_orgs_resendInvite", getContext, async ({ orgId, invitationId }) => {
       try {
-        const result = await getClient().post(`/organizations/${orgId}/invitations/${invitationId}/resend`);
+        const result = await getClient().post(`/organizations/${encodeURIComponent(orgId)}/invitations/${encodeURIComponent(invitationId)}/resend`);
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
@@ -366,7 +368,7 @@ export function registerOrgTools(
       title: "elnora_orgs_invitationInfo",
       description: "Get information about an invitation by token",
       inputSchema: {
-        token: z.string().min(1).max(500).describe("Invitation token"),
+        token: invitationTokenSchema,
 
         ...OUTPUT_OPTIONS_SCHEMA,
       },
@@ -374,7 +376,7 @@ export function registerOrgTools(
     },
     withGuard("elnora_orgs_invitationInfo", getContext, async ({ token }) => {
       try {
-        const result = await getClient().get(`/invitations/${token}`);
+        const result = await getClient().get(`/invitations/${encodeURIComponent(token)}`);
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
@@ -388,7 +390,7 @@ export function registerOrgTools(
       title: "elnora_orgs_acceptInvite",
       description: "Accept an organization invitation by token",
       inputSchema: {
-        token: z.string().min(1).max(500).describe("Invitation token"),
+        token: invitationTokenSchema,
 
         ...OUTPUT_OPTIONS_SCHEMA,
       },
@@ -396,7 +398,7 @@ export function registerOrgTools(
     },
     withGuard("elnora_orgs_acceptInvite", getContext, async ({ token }) => {
       try {
-        const result = await getClient().post(`/invitations/${token}/accept`);
+        const result = await getClient().post(`/invitations/${encodeURIComponent(token)}/accept`);
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };

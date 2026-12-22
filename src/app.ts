@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
@@ -14,7 +13,7 @@ import { corsMiddleware } from "./middleware/cors.js";
 import { SUPPORTED_SCOPES, ALL_SCOPES } from "./constants.js";
 import { logAuthEvent } from "./middleware/tool-logging.js";
 import { TokenStore } from "./auth/token-store.js";
-import { resolveApiKeyFromHeaders } from "./auth/api-key-header.js";
+import { isElnoraApiKey, resolveApiKeyFromHeaders } from "./auth/api-key-header.js";
 import { validateApiKey } from "./auth/validate-api-key.js";
 import { authzBindingCookieName, readSingleCookie, bindingCookieOptions } from "./auth/authz-binding.js";
 import { renderConsentErrorPage, CONSENT_CSP } from "./auth/consent-page.js";
@@ -37,6 +36,15 @@ export function createApp(
 
   // --- Security middleware (CoSAI MCP-T7) ---
   app.use(corsMiddleware(config));
+  app.use("/mcp", rateLimit({
+    windowMs: 60_000,
+    limit: 150,
+    standardHeaders: false,
+    legacyHeaders: false,
+    keyGenerator: (req) => ipKeyGenerator(req.ip || req.socket.remoteAddress || "unresolved"),
+    message: { error: "rate_limit_exceeded", error_description: "Too many requests. Please retry later." },
+  }));
+  app.use("/register", express.json({ limit: "16kb" }));
   app.use(express.json({ limit: "1mb" })); // Payload size limit (CoSAI MCP-T10)
 
   // Security headers — defense-in-depth (CoSAI MCP-T7)
@@ -198,11 +206,8 @@ export function createApp(
       const apiKeyHeader = req.headers["x-api-key"];
       if (authHeader) return `auth:${bucketHash(authHeader)}`;
       if (apiKeyHeader) return `key:${bucketHash(String(apiKeyHeader))}`;
-      const ip = req.ip || req.socket.remoteAddress;
-      if (!ip) return `ip:unresolved:${crypto.randomUUID()}`;
-      // Maps IPv4-mapped IPv6 (::ffff:127.0.0.1) to IPv4 and keys other IPv6 addresses by their /56
-      // network, so a client cannot get a fresh limit by rotating addresses within its own prefix.
-      return `ip:${ipKeyGenerator(ip)}`;
+      // Group IPv6 addresses by /56; never give unresolved addresses a fresh bucket per request.
+      return `ip:${ipKeyGenerator(req.ip || req.socket.remoteAddress || "unresolved")}`;
     },
     message: { error: "rate_limit_exceeded", error_description: "Too many requests. Please retry later." },
   }));
@@ -217,6 +222,14 @@ export function createApp(
    */
   async function apiKeyAuthMiddleware(req: Request, res: Response, next: NextFunction): Promise<void> {
     const token = resolveApiKeyFromHeaders(req.headers["x-api-key"], req.headers["authorization"]);
+    if (token !== undefined && !isElnoraApiKey(token)) {
+      logAuthEvent("api_key_rejected", "unknown");
+      res.status(401).json({
+        error: "invalid_api_key",
+        error_description: "Malformed API key",
+      });
+      return;
+    }
 
     // codeql[js/user-controlled-bypass] Dual auth by design: both API key and OAuth paths
     // validate credentials server-side. API key is validated by the platform's token endpoint;

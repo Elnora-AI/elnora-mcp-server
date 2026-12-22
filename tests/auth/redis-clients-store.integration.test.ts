@@ -2,33 +2,25 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { Redis } from "ioredis";
 import { RedisClientsStore } from "../../src/auth/redis-clients-store.js";
 
-const REDIS_URL = process.env.REDIS_URL || "redis://localhost:6379";
+const REDIS_URL = process.env.REDIS_URL;
 const TEST_PREFIX = "elnora:mcp:client:";
 
 let store: RedisClientsStore;
 let cleanupRedis: Redis;
-let redisAvailable = false;
 
 beforeAll(async () => {
-  try {
-    cleanupRedis = new Redis(REDIS_URL, { maxRetriesPerRequest: 1, connectTimeout: 2000 });
-    await cleanupRedis.ping();
-    redisAvailable = true;
-    store = new RedisClientsStore(REDIS_URL);
-  } catch {
-    // Redis not available — tests will be skipped
-  }
+  if (!REDIS_URL) return;
+  cleanupRedis = new Redis(REDIS_URL, { maxRetriesPerRequest: 1, connectTimeout: 2000 });
+  await cleanupRedis.ping();
+  store = new RedisClientsStore(REDIS_URL);
 });
 
 afterAll(async () => {
-  if (redisAvailable) {
-    await store.disconnect();
-    await cleanupRedis.quit();
-  }
+  await store?.disconnect();
+  cleanupRedis?.disconnect();
 });
 
 beforeEach(async () => {
-  if (!redisAvailable) return;
   // Clean up test keys
   const keys = await cleanupRedis.keys(`${TEST_PREFIX}*`);
   if (keys.length > 0) {
@@ -36,7 +28,7 @@ beforeEach(async () => {
   }
 });
 
-describe.skipIf(!redisAvailable)("RedisClientsStore integration", () => {
+describe.skipIf(!REDIS_URL)("RedisClientsStore integration", () => {
   describe("ping", () => {
     it("succeeds when Redis is available", async () => {
       await expect(store.ping()).resolves.not.toThrow();
@@ -75,7 +67,7 @@ describe.skipIf(!redisAvailable)("RedisClientsStore integration", () => {
 
     it("round-trips all client fields correctly", async () => {
       const registered = await store.registerClient({
-        redirect_uris: ["https://app.example.com/callback", "http://localhost:3000/callback"],
+        redirect_uris: ["https://localhost/callback", "http://localhost:3000/callback"],
         token_endpoint_auth_method: "client_secret_post",
         grant_types: ["authorization_code", "refresh_token"],
         response_types: ["code"],
@@ -84,7 +76,7 @@ describe.skipIf(!redisAvailable)("RedisClientsStore integration", () => {
 
       const retrieved = await store.getClient(registered.client_id);
       expect(retrieved).toEqual(registered);
-      expect(retrieved!.redirect_uris).toEqual(["https://app.example.com/callback", "http://localhost:3000/callback"]);
+      expect(retrieved!.redirect_uris).toEqual(["https://localhost/callback", "http://localhost:3000/callback"]);
       expect(retrieved!.token_endpoint_auth_method).toBe("client_secret_post");
       expect(retrieved!.grant_types).toEqual(["authorization_code", "refresh_token"]);
     });
@@ -95,6 +87,19 @@ describe.skipIf(!redisAvailable)("RedisClientsStore integration", () => {
 
       expect(client1.client_id).not.toBe(client2.client_id);
       expect(client1.client_secret).not.toBe(client2.client_secret);
+    });
+
+    it("does not persist unneeded metadata", async () => {
+      const registered = await store.registerClient({
+        redirect_uris: ["http://localhost/callback"],
+        client_name: "Test client",
+        contacts: ["example@example.com"],
+        jwks: { keys: [] },
+      });
+      const stored = await store.getClient(registered.client_id);
+      expect(stored).toMatchObject({ client_name: "Test client" });
+      expect(stored).not.toHaveProperty("contacts");
+      expect(stored).not.toHaveProperty("jwks");
     });
 
     it("sets TTL on client key", async () => {
