@@ -5,6 +5,159 @@ All notable changes to the Elnora MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.8.13](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.12...mcp-server-v1.8.13) (2026-12-10)
+
+
+### Bug Fixes
+
+* **docker:** bump base image to node 26.15.0 on alpine ([#456](https://github.com/Elnora-AI/elnora-mcp-server/issues/456)) ([67fd5ac](https://github.com/Elnora-AI/elnora-mcp-server/commit/67fd5ac9089c6e36ea5c0558e27edb463b2d9f34))
+
+## [1.8.12](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.11...mcp-server-v1.8.12) (2026-12-07)
+
+
+### Bug Fixes
+
+* **deps:** bump cross-spawn from 7.0.6 to 7.1.2 ([#448](https://github.com/Elnora-AI/elnora-mcp-server/issues/448)) ([e372057](https://github.com/Elnora-AI/elnora-mcp-server/commit/e37205767e4711fdbc66f3dd713e9e2c035a2d00))
+* **docker:** bump base image ([#440](https://github.com/Elnora-AI/elnora-mcp-server/issues/440)) ([4fc483f](https://github.com/Elnora-AI/elnora-mcp-server/commit/4fc483f2dbb293d02fe7bbddbed62081ce4c76d2))
+* **docker:** bump base image ([#452](https://github.com/Elnora-AI/elnora-mcp-server/issues/452)) ([69c19e5](https://github.com/Elnora-AI/elnora-mcp-server/commit/69c19e5482b425a37ec39cc47b1586cd199e3532))
+
+## [1.8.11](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.10...mcp-server-v1.8.11) (2026-11-23)
+
+
+### Bug Fixes
+
+* **docker:** bump base image ([#438](https://github.com/Elnora-AI/elnora-mcp-server/issues/438)) ([2ffccf8](https://github.com/Elnora-AI/elnora-mcp-server/commit/2ffccf89e89619e01787dc7e6798e95e25dd95b5))
+
+## [1.8.10](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.9...mcp-server-v1.8.10) (2026-11-15)
+
+
+### Bug Fixes
+
+* **deps:** bump hono from 4.13.13 to 4.13.18 ([#435](https://github.com/Elnora-AI/elnora-mcp-server/issues/435)) ([e936d1e](https://github.com/Elnora-AI/elnora-mcp-server/commit/e936d1e93534bd27d4a4f37298e292eb18d9895c))
+
+## [1.8.9](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.8...mcp-server-v1.8.9) (2026-11-13)
+
+
+### Bug Fixes
+
+* **docker:** bump base image ([#426](https://github.com/Elnora-AI/elnora-mcp-server/issues/426)) ([eb4872e](https://github.com/Elnora-AI/elnora-mcp-server/commit/eb4872ef7883ecd45c3f72790bf6030f62703ac7))
+
+## [1.8.8](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.7...mcp-server-v1.8.8) (2026-11-03)
+
+
+### Bug Fixes
+
+* **deps:** bump follow-redirects from 1.16.1 to 1.16.2 ([#418](https://github.com/Elnora-AI/elnora-mcp-server/issues/418)) ([d27d5c7](https://github.com/Elnora-AI/elnora-mcp-server/commit/d27d5c75340620efd17f2b3d76de80bb7b2e3e47))
+
+## [1.8.7](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.6...mcp-server-v1.8.7) (2026-10-31)
+
+
+### Bug Fixes
+
+* **auth:** end the session on any refused grant, and on a refused sign-in code ([#415](https://github.com/Elnora-AI/elnora-mcp-server/issues/415)) ([74ead8d](https://github.com/Elnora-AI/elnora-mcp-server/commit/74ead8d89bbb23edf7973ab7b2e64e6b8efb8bb9))
+
+## [1.8.6](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.5...mcp-server-v1.8.6) (2026-10-30)
+
+
+### Bug Fixes
+
+* **auth:** end the session when the user no longer has access to the organization ([#410](https://github.com/Elnora-AI/elnora-mcp-server/issues/410)) ([24154b7](https://github.com/Elnora-AI/elnora-mcp-server/commit/24154b73fc9b965b1ec711f4fd1e50ef0713b6f8))
+* **deps:** bump @hono/node-server from 2.0.12 to 2.1.5 ([#413](https://github.com/Elnora-AI/elnora-mcp-server/issues/413)) ([0e7cfe9](https://github.com/Elnora-AI/elnora-mcp-server/commit/0e7cfe9ce4f860d626679bdd7d6348f263ede557))
+
+## [1.8.5](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.4...mcp-server-v1.8.5) (2026-10-29)
+
+
+### Bug Fixes
+
+* **auth:** keep OAuth sessions signed in across token refreshes ([#407](https://github.com/Elnora-AI/elnora-mcp-server/issues/407)) ([99c0f9e](https://github.com/Elnora-AI/elnora-mcp-server/commit/99c0f9e571e9d68b3c9b2255560c35836dfe72fc))
+
+## [1.8.4](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.3...mcp-server-v1.8.4) (2026-10-24)
+
+
+### Bug Fixes
+
+* **deps:** bump body-parser to 2.4.0 and fast-uri to 4.2.3 ([#405](https://github.com/Elnora-AI/elnora-mcp-server/issues/405)) ([6df415e](https://github.com/Elnora-AI/elnora-mcp-server/commit/6df415ebeb51a258bdd2bcea23d7c833152b0616))
+
+## [1.8.3](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.2...mcp-server-v1.8.3) (2026-10-23)
+
+
+### Bug Fixes
+
+* **docker:** bump base image to node 26.12.1 ([#403](https://github.com/Elnora-AI/elnora-mcp-server/issues/403)) ([c3926a7](https://github.com/Elnora-AI/elnora-mcp-server/commit/c3926a7658842cce54efcb9ea5047714ce096a07))
+* harden outbound redirect handling and IPv6 rate limiting ([#401](https://github.com/Elnora-AI/elnora-mcp-server/issues/401)) ([55b44e8](https://github.com/Elnora-AI/elnora-mcp-server/commit/55b44e8a5d4a29aace92b8b693aa46cb2aa13370))
+
+## [1.8.2](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.1...mcp-server-v1.8.2) (2026-10-23)
+
+
+### Bug Fixes
+
+* **deps:** bump hono from 4.13.7 to 4.13.13 ([#394](https://github.com/Elnora-AI/elnora-mcp-server/issues/394)) ([ec4bb1b](https://github.com/Elnora-AI/elnora-mcp-server/commit/ec4bb1b4065365b99f6782f0a727c674b0de6aef))
+
+## [1.8.1](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.0...mcp-server-v1.8.1) (2026-10-14)
+
+
+### Bug Fixes
+
+* **auth:** drop projects:read from the hosted consent allowlist ([#383](https://github.com/Elnora-AI/elnora-mcp-server/issues/383)) ([5c70f5f](https://github.com/Elnora-AI/elnora-mcp-server/commit/5c70f5fb6d7801e56da04d0c2ee563fb4cdb521f))
+
+## [1.8.0](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.7.14...mcp-server-v1.8.0) (2026-10-14)
+
+
+### Features
+
+* **auth:** add MCP-server consent screen for hosted OAuth clients ([#381](https://github.com/Elnora-AI/elnora-mcp-server/issues/381)) ([8735e87](https://github.com/Elnora-AI/elnora-mcp-server/commit/8735e8719a8504ea260ffb05f36764356534ec10))
+
+## [1.7.14](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.7.13...mcp-server-v1.7.14) (2026-10-08)
+
+
+### Bug Fixes
+
+* **auth:** bind the authorization request to the initiating user agent ([#375](https://github.com/Elnora-AI/elnora-mcp-server/issues/375)) ([82f9aae](https://github.com/Elnora-AI/elnora-mcp-server/commit/82f9aae62f8fa33be7545d52facfe3db262c16ea))
+* **deps:** bump 2 dependencies ([#374](https://github.com/Elnora-AI/elnora-mcp-server/issues/374)) ([01b75fd](https://github.com/Elnora-AI/elnora-mcp-server/commit/01b75fdc210fc5ad9c382d2c64c955db59fd8a7a))
+
+## [1.7.13](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.7.12...mcp-server-v1.7.13) (2026-10-01)
+
+
+### Bug Fixes
+
+* **deps:** bump fast-uri from 4.1.4 to 4.2.1 ([#364](https://github.com/Elnora-AI/elnora-mcp-server/issues/364)) ([d51657f](https://github.com/Elnora-AI/elnora-mcp-server/commit/d51657f7a731ac32be929a029b3f9d5d46e1b9f7))
+
+## [1.7.12](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.7.11...mcp-server-v1.7.12) (2026-09-30)
+
+
+### Bug Fixes
+
+* **deps:** bump ip-address from 10.4.0 to 10.7.2 ([#360](https://github.com/Elnora-AI/elnora-mcp-server/issues/360)) ([4dab413](https://github.com/Elnora-AI/elnora-mcp-server/commit/4dab413fcceaf2059c21e91215d4547c0607ab0b))
+
+## [1.7.11](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.7.10...mcp-server-v1.7.11) (2026-09-22)
+
+
+### Bug Fixes
+
+* **auth:** enforce loopback-only redirect URIs at authorization, not just registration ([#353](https://github.com/Elnora-AI/elnora-mcp-server/issues/353)) ([424ccae](https://github.com/Elnora-AI/elnora-mcp-server/commit/424ccae2b4574a8837865b465ace6825bce1164c))
+
+## [1.7.10](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.7.9...mcp-server-v1.7.10) (2026-09-22)
+
+
+### Bug Fixes
+
+* **auth:** restrict Dynamic Client Registration to loopback redirect URIs ([#351](https://github.com/Elnora-AI/elnora-mcp-server/issues/351)) ([b5a0db3](https://github.com/Elnora-AI/elnora-mcp-server/commit/b5a0db3f87490458e3051eb18e7d7abd80b63034))
+
+## [1.7.9](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.7.8...mcp-server-v1.7.9) (2026-09-16)
+
+
+### Bug Fixes
+
+* **docker:** bump base image ([#344](https://github.com/Elnora-AI/elnora-mcp-server/issues/344)) ([fe12288](https://github.com/Elnora-AI/elnora-mcp-server/commit/fe12288ec7538dfe66ac9973f80abd2c467518da))
+
+## [1.7.8](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.7.7...mcp-server-v1.7.8) (2026-09-10)
+
+
+### Bug Fixes
+
+* **deps:** bump hono from 4.13.3 to 4.13.5 ([#339](https://github.com/Elnora-AI/elnora-mcp-server/issues/339)) ([21c9cb1](https://github.com/Elnora-AI/elnora-mcp-server/commit/21c9cb19e6a3f6ca35cee507029dfa80a2831a47))
+* **docker:** bump base image to node 26.8.2 ([#341](https://github.com/Elnora-AI/elnora-mcp-server/issues/341)) ([7720436](https://github.com/Elnora-AI/elnora-mcp-server/commit/77204362d762fc692f3e5e1e4a825146bc16a6cb))
+
 ## [1.7.7](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.7.6...mcp-server-v1.7.7) (2026-09-03)
 
 
