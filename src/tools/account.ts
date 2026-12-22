@@ -106,31 +106,6 @@ export function registerAccountTools(
   );
 
   server.registerTool(
-    "elnora_account_delete",
-    {
-      title: "elnora_account_delete",
-      description: "Delete your own account",
-      inputSchema: {
-        yes: z.boolean().optional().default(false).describe("Skip confirmation (required true for MCP)"),
-
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    },
-    withGuard("elnora_account_delete", getContext, async ({ yes }) => {
-      try {
-        if (!yes) {
-          return { content: [{ type: "text" as const, text: "Error: Account deletion requires yes=true to confirm." }], isError: true };
-        }
-        await getClient().del("/account/me");
-        return { content: [{ type: "text" as const, text: JSON.stringify({ deleted: true }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
-  );
-
-  server.registerTool(
     "elnora_account_users",
     {
       title: "elnora_account_users",

@@ -73,7 +73,7 @@ export const SCOPE_DESCRIPTIONS: Record<string, string> = {
   "api-keys:write": "Create and revoke API keys",
   "audit:read": "View your audit log",
   "account:read": "View your account profile",
-  "account:write": "Modify your account, including deleting it",
+  "account:write": "Modify your account",
   "feedback:write": "Submit feedback",
 };
 
