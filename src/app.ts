@@ -13,7 +13,7 @@ import { corsMiddleware } from "./middleware/cors.js";
 import { SUPPORTED_SCOPES, ALL_SCOPES } from "./constants.js";
 import { logAuthEvent } from "./middleware/tool-logging.js";
 import { TokenStore } from "./auth/token-store.js";
-import { isElnoraApiKey, resolveApiKeyFromHeaders } from "./auth/api-key-header.js";
+import { resolveApiKeyFromHeaders } from "./auth/api-key-header.js";
 import { validateApiKey } from "./auth/validate-api-key.js";
 import { authzBindingCookieName, readSingleCookie, bindingCookieOptions } from "./auth/authz-binding.js";
 import { renderConsentErrorPage, CONSENT_CSP } from "./auth/consent-page.js";
@@ -222,19 +222,10 @@ export function createApp(
    */
   async function apiKeyAuthMiddleware(req: Request, res: Response, next: NextFunction): Promise<void> {
     const token = resolveApiKeyFromHeaders(req.headers["x-api-key"], req.headers["authorization"]);
-    if (token !== undefined && !isElnoraApiKey(token)) {
-      logAuthEvent("api_key_rejected", "unknown");
-      res.status(401).json({
-        error: "invalid_api_key",
-        error_description: "Malformed API key",
-      });
-      return;
-    }
-
     // codeql[js/user-controlled-bypass] Dual auth by design: both API key and OAuth paths
     // validate credentials server-side. API key is validated by the platform's token endpoint;
     // absence of an API key falls through to OAuth bearer token verification in ensureAuthenticated.
-    if (!token) {
+    if (token === undefined) {
       next();
       return;
     }
@@ -246,7 +237,7 @@ export function createApp(
       logAuthEvent("api_key_rejected", "unknown");
       res.status(401).json({
         error: "invalid_api_key",
-        error_description: "API key rejected by platform",
+        error_description: "API key rejected",
       });
       return;
     }

@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import type { ElnoraConfig } from "../types.js";
 import type { TokenStore } from "./token-store.js";
 import { logAuthEvent } from "../middleware/tool-logging.js";
+import { isElnoraApiKey } from "./api-key-header.js";
 
 const CACHE_TTL_SECONDS = 90;
 const INVALID_CACHE_TTL_SECONDS = 30;
@@ -41,6 +42,8 @@ export async function validateApiKey(
   config: ElnoraConfig,
   store: Pick<TokenStore, "getApiKeyValidation" | "setApiKeyValidation">,
 ): Promise<{ userId: string } | null> {
+  if (!isElnoraApiKey(token)) return null;
+
   const keyHash = deriveCacheKey(token, config.mcpServiceKey);
 
   try {
