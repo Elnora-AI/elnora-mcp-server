@@ -3,41 +3,33 @@ import { Redis } from "ioredis";
 import { RedisTokenStore } from "../../src/auth/redis-token-store.js";
 import type { AuthorizationSession, TokenRecord } from "../../src/types.js";
 
-const REDIS_URL = process.env.REDIS_URL || "redis://localhost:6379";
+const REDIS_URL = process.env.REDIS_URL;
 const TEST_PREFIX = "elnora:mcp:";
 
 let store: RedisTokenStore;
 let cleanupRedis: Redis;
-let redisAvailable = false;
 
 beforeAll(async () => {
-  try {
-    cleanupRedis = new Redis(REDIS_URL, { maxRetriesPerRequest: 1, connectTimeout: 2000 });
-    await cleanupRedis.ping();
-    redisAvailable = true;
-    store = new RedisTokenStore(REDIS_URL);
-  } catch {
-    // Redis not available — tests will be skipped
-  }
+  if (!REDIS_URL) return;
+  cleanupRedis = new Redis(REDIS_URL, { maxRetriesPerRequest: 1, connectTimeout: 2000 });
+  await cleanupRedis.ping();
+  store = new RedisTokenStore(REDIS_URL);
 });
 
 afterAll(async () => {
-  if (redisAvailable) {
-    await store.disconnect();
-    await cleanupRedis.quit();
-  }
+  await store?.disconnect();
+  cleanupRedis?.disconnect();
 });
 
 beforeEach(async () => {
-  if (!redisAvailable) return;
-  // Clean up test keys
-  const keys = await cleanupRedis.keys(`${TEST_PREFIX}*`);
+  // Clean up token keys without deleting the parallel client suite's keys.
+  const keys = (await cleanupRedis.keys(`${TEST_PREFIX}*`)).filter((key) => !key.startsWith(`${TEST_PREFIX}client:`));
   if (keys.length > 0) {
     await cleanupRedis.del(...keys);
   }
 });
 
-describe.skipIf(!redisAvailable)("RedisTokenStore integration", () => {
+describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
   const mockSession: AuthorizationSession = {
     clientId: "test-client",
     codeChallenge: "challenge-123",
@@ -182,6 +174,13 @@ describe.skipIf(!redisAvailable)("RedisTokenStore integration", () => {
     it("returns undefined for missing entries", async () => {
       const result = await store.getApiKeyValidation("does-not-exist");
       expect(result).toBeUndefined();
+    });
+
+    it("preserves a negative result separately from a cache miss", async () => {
+      await store.setApiKeyValidation("key-hash-invalid", null, 30);
+      expect(await store.getApiKeyValidation("key-hash-invalid")).toBeNull();
+      await store.deleteApiKeyValidation("key-hash-invalid");
+      expect(await store.getApiKeyValidation("key-hash-invalid")).toBeUndefined();
     });
 
     it("respects TTL", async () => {

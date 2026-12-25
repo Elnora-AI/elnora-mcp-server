@@ -37,36 +37,11 @@ export function withGuard<T extends Record<string, unknown>>(
       fields: typeof params.fields === "string" ? params.fields : undefined,
     };
 
-    // Public tools (empty required scopes) skip auth context entirely
-    if (isPublic) {
-      const start = Date.now();
-      try {
-        const result = await handler(params);
-        logToolInvocation(toolName, params, "anonymous", {
-          success: !result.isError,
-          durationMs: Date.now() - start,
-        });
-        return applyOutputOptions(result, outputOptions);
-      } catch (error) {
-        logToolInvocation(toolName, params, "anonymous", {
-          success: false,
-          durationMs: Date.now() - start,
-        });
-        return {
-          content: [{
-            type: "text" as const,
-            text: `Error: Unexpected error in ${toolName}: ${error instanceof Error ? error.message : String(error)}`,
-          }],
-          isError: true,
-        };
-      }
-    }
-
     const ctx = getContext();
     const start = Date.now();
 
     // Scope enforcement
-    const missing = checkToolScopes(toolName, ctx.scopes);
+    const missing = isPublic ? [] : checkToolScopes(toolName, ctx.scopes);
     if (missing.length > 0) {
       logToolInvocation(toolName, params, ctx.clientId, { success: false, durationMs: Date.now() - start });
       return {

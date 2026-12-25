@@ -93,7 +93,7 @@ function providerFor(tokenValidationPath = "/auth/validate-token"): ElnoraOAuthP
 
 describe("platform requests do not follow redirects", () => {
   it("API key validation rejects the key", async () => {
-    expect(await validateApiKey("elnora_live_key", configFor("/auth/validate-token"), store)).toBeNull();
+    expect(await validateApiKey(`elnora_live_${"a".repeat(32)}`, configFor("/auth/validate-token"), store)).toBeNull();
     expect(reachedElsewhere).toEqual([]);
   });
 

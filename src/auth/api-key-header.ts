@@ -18,6 +18,10 @@
 /** Prefix carried by every Elnora API key (`elnora_live_` + 32 chars). */
 export const API_KEY_TOKEN_PREFIX = "elnora_live_";
 
+export function isElnoraApiKey(token: string): boolean {
+  return token.startsWith(API_KEY_TOKEN_PREFIX) && /^[a-z0-9]{32}$/.test(token.slice(API_KEY_TOKEN_PREFIX.length));
+}
+
 function firstHeaderValue(value: string | string[] | undefined): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
@@ -31,7 +35,7 @@ export function resolveApiKeyFromHeaders(
   authorization: string | string[] | undefined,
 ): string | undefined {
   const fromHeader = firstHeaderValue(xApiKey);
-  if (fromHeader) return fromHeader;
+  if (fromHeader !== undefined) return fromHeader;
 
   // Plain string parsing (no regex) so a crafted Authorization header can't
   // cause backtracking / ReDoS.

@@ -56,6 +56,21 @@ describe("withGuard", () => {
     expect(result.content[0].text).toBe("healthy");
   });
 
+  it("attributes the scope-free invitation lookup to its authenticated client", async () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const handler = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "ok" }] });
+      const guarded = withGuard("elnora_orgs_invitationInfo", () => makeContext([]), handler);
+      await guarded({ token: "example" });
+      expect(handler).toHaveBeenCalled();
+      expect(JSON.parse(spy.mock.calls[0][0] as string)).toMatchObject({
+        clientId: "test-client", params: { token: "[REDACTED]" }, success: true,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("catches thrown errors from handler and returns isError", async () => {
     const handler = vi.fn().mockRejectedValue(new Error("unexpected crash"));
     const guarded = withGuard("elnora_tasks_list", () => makeContext(["tasks:read"]), handler);
