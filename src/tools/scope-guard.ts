@@ -117,7 +117,6 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   elnora_account_update: ["account:write"],
   elnora_account_agreements: ["account:read"],
   elnora_account_acceptTerms: ["account:write"],
-  elnora_account_delete: ["account:write"],
   elnora_account_users: ["account:read"],
   elnora_account_addLegalDoc: ["account:write"],
   elnora_account_updateLegalDoc: ["account:write"],

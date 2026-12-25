@@ -61,12 +61,6 @@ describe("route corrections (regression for 404/405 tool bugs)", () => {
     expect(client.get).toHaveBeenCalledWith("/organizations/all");
   });
 
-  it("elnora_account_delete → DELETE /account/me", async () => {
-    const { client, invoke } = makeServerWithSpyClient();
-    await invoke("elnora_account_delete", { yes: true });
-    expect(client.del).toHaveBeenCalledWith("/account/me");
-  });
-
   it("elnora_account_users → GET /account/user/list", async () => {
     const { client, invoke } = makeServerWithSpyClient();
     await invoke("elnora_account_users", {});

@@ -1,4 +1,6 @@
 import { describe, it, expect } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createElnoraServer, RequestContext } from "../../src/server.js";
 import { ElnoraApiClient } from "../../src/services/elnora-api-client.js";
 import { ElnoraConfig } from "../../src/types.js";
@@ -51,7 +53,7 @@ describe("Tool Registration", () => {
       library: ["elnora_library_files", "elnora_library_folders", "elnora_library_createFolder", "elnora_library_renameFolder", "elnora_library_deleteFolder"],
       apiKeys: ["elnora_api-keys_list", "elnora_api-keys_create", "elnora_api-keys_revoke", "elnora_api-keys_getPolicy", "elnora_api-keys_setPolicy"],
       audit: ["elnora_audit_list"],
-      account: ["elnora_account_get", "elnora_account_update", "elnora_account_agreements", "elnora_account_acceptTerms", "elnora_account_delete", "elnora_account_users", "elnora_account_addLegalDoc", "elnora_account_updateLegalDoc", "elnora_account_deleteLegalDoc"],
+      account: ["elnora_account_get", "elnora_account_update", "elnora_account_agreements", "elnora_account_acceptTerms", "elnora_account_users", "elnora_account_addLegalDoc", "elnora_account_updateLegalDoc", "elnora_account_deleteLegalDoc"],
       feedback: ["elnora_feedback_submit"],
       flags: ["elnora_flags_list", "elnora_flags_get", "elnora_flags_set"],
       health: ["elnora_health_check"],
@@ -69,6 +71,23 @@ describe("Tool Registration", () => {
     const getContext = () => createTestContext();
     const server = createElnoraServer(getContext);
     expect(server).toBeDefined();
+  });
+
+  it("does not advertise account deletion, even with all scopes", async () => {
+    const server = createElnoraServer(createTestContext);
+    const client = new Client({ name: "test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      const { tools } = await client.listTools();
+      const names = tools.map(({ name }) => name);
+      expect(names).toContain("elnora_account_update");
+      expect(names).not.toContain("elnora_account_delete");
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 });
 
