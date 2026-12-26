@@ -72,7 +72,8 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   elnora_files_access: ["files:read"],
   elnora_files_extraction: ["files:read"],
   elnora_files_retryExtraction: ["files:write"],
-  elnora_files_run: ["files:write", "messages:write"],
+  // The output of a run shows the file.
+  elnora_files_run: ["files:read", "files:write", "messages:write"],
 
   // Folders (canonical files:read / files:write)
   elnora_folders_roots: ["files:read"],

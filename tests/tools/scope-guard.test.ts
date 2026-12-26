@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { checkToolScopes, TOOL_SCOPES } from "../../src/tools/scope-guard.js";
+import { checkToolScopes, isToolVisibleForScopes, TOOL_SCOPES } from "../../src/tools/scope-guard.js";
 
 describe("checkToolScopes", () => {
   it("returns empty array when all scopes are granted", () => {
@@ -42,6 +42,12 @@ describe("checkToolScopes", () => {
     expect(checkToolScopes("elnora_tasks_stopAgents", ["tasks:write"], { agentId: "sub-1" })).toEqual([]);
     expect(checkToolScopes("elnora_tasks_stopAgents", ["tasks:write"], {})).toEqual(["tasks:read", "messages:read"]);
     expect(checkToolScopes("elnora_tasks_stopAgents", ["tasks:write", "tasks:read", "messages:read"], {})).toEqual([]);
+  });
+
+  it("requires files:read too for elnora_files_run, whose output shows the file", () => {
+    expect(checkToolScopes("elnora_files_run", ["files:write", "messages:write"])).toEqual(["files:read"]);
+    expect(isToolVisibleForScopes("elnora_files_run", ["files:write", "messages:write"])).toBe(false);
+    expect(checkToolScopes("elnora_files_run", ["files:read", "files:write", "messages:write"])).toEqual([]);
   });
 
   it("requires both tasks:write and files:write for elnora_tasks_deleteAttachment", () => {

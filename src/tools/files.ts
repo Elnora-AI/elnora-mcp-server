@@ -1061,7 +1061,7 @@ export function registerFileTools(
     "elnora_files_run",
     {
       title: "elnora_files_run",
-      description: "Run a script file in a task's sandbox. Uses credits for the sandbox time (requires files:write and messages:write).",
+      description: "Run a script file in a task's sandbox. Uses credits for the sandbox time (requires files:read, files:write and messages:write).",
       inputSchema: {
         fileId: z.string().uuid().describe("Code file UUID"),
         taskId: z.string().uuid().describe("Task UUID providing the sandbox"),
