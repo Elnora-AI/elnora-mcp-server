@@ -117,4 +117,90 @@ describe("HTTP input bounds", () => {
     expect(valid.status).toBe(201);
     expect(await valid.json()).not.toHaveProperty("contacts");
   });
+
+  it("registers a public PKCE client without a client_secret when token_endpoint_auth_method is none", async () => {
+    const baseUrl = await boot();
+    const res = await fetch(`${baseUrl}/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        redirect_uris: ["http://localhost/callback"],
+        token_endpoint_auth_method: "none",
+      }),
+    });
+
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(body.client_id).toBeDefined();
+    expect(body).not.toHaveProperty("client_secret");
+    expect(body).not.toHaveProperty("client_secret_expires_at");
+  });
+});
+
+async function postBatch(baseUrl: string, apiKey: string, ip: string): Promise<Response> {
+  return fetch(`${baseUrl}/mcp`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "X-API-Key": apiKey,
+      "X-Forwarded-For": ip,
+    },
+    body: "[]",
+  });
+}
+
+function key(seed: string): string {
+  return `elnora_live_${seed.repeat(32).slice(0, 32)}`;
+}
+
+describe("/mcp post-auth per-principal rate limit", () => {
+  it("rejects JSON-RPC batch requests with the JSON-RPC invalid-request error", async () => {
+    const baseUrl = await boot();
+    const apiKey = key("a");
+    const post = vi.spyOn(axios, "post").mockResolvedValue({
+      data: { valid: true, userId: "42", organizationId: "org-1", scopes: ["tasks:read"] },
+    });
+    try {
+      const res = await postBatch(baseUrl, apiKey, "198.51.100.10");
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({
+        jsonrpc: "2.0",
+        error: { code: -32600, message: "JSON-RPC batch requests are not supported" },
+        id: null,
+      });
+    } finally {
+      post.mockRestore();
+    }
+  });
+
+  it("shares one post-auth budget across users in the same organization, independent of source IP", async () => {
+    const baseUrl = await boot();
+    const keyA = key("a");
+    const keyB = key("b");
+    const keyC = key("c");
+    const post = vi.spyOn(axios, "post").mockImplementation(async (_url, body) => {
+      const token = (body as { token?: string }).token;
+      if (token === keyA || token === keyB) {
+        return { data: { valid: true, userId: token === keyA ? "user-a" : "user-b", organizationId: "org-shared", scopes: ["tasks:read"] } };
+      }
+      return { data: { valid: true, userId: "user-c", organizationId: "org-other", scopes: ["tasks:read"] } };
+    });
+
+    try {
+      // Rotate both credentials and source IPs: neither the pre-auth IP bucket nor token rotation may reset
+      // the organization-scoped post-auth bucket.
+      for (let i = 0; i < MCP_LIMIT; i++) {
+        const res = await postBatch(baseUrl, i % 2 === 0 ? keyA : keyB, `198.51.100.${i + 1}`);
+        expect(res.status).toBe(400);
+      }
+
+      expect((await postBatch(baseUrl, keyA, "198.51.100.250")).status).toBe(429);
+      expect((await postBatch(baseUrl, keyB, "198.51.100.251")).status).toBe(429);
+      // A different organization has its own post-auth budget and still reaches the batch rejection.
+      expect((await postBatch(baseUrl, keyC, "198.51.100.252")).status).toBe(400);
+    } finally {
+      post.mockRestore();
+    }
+  }, 20_000);
 });

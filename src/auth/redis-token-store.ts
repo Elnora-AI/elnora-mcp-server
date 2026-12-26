@@ -1,5 +1,5 @@
 import { Redis } from "ioredis";
-import { AuthorizationSession, TokenRecord } from "../types.js";
+import { AuthorizationSession, CachedApiKeyValidationResult, ApiKeyValidationResult, TokenRecord } from "../types.js";
 import { TokenStore } from "./token-store.js";
 
 // Redis key prefixes — tokens are base64url strings (already URL-safe, fixed-length)
@@ -41,7 +41,7 @@ return 1
  * - elnora:mcp:token:{accessToken}      → JSON TokenRecord (30 day TTL)
  * - elnora:mcp:refresh:{refreshToken}   → accessToken (30 day TTL)
  * - elnora:mcp:vcache:{accessToken}     → epoch seconds (30 sec TTL)
- * - elnora:mcp:apikey-vcache:{keyHash}  → JSON { userId } (90 sec TTL)
+ * - elnora:mcp:apikey-vcache:{keyHash}  → JSON validated identity/scopes (90 sec TTL)
  *
  * Tokens used as key suffixes are base64url-encoded crypto.randomBytes(32).
  * Redis is in a private VPC with TLS + password auth; key enumeration
@@ -100,6 +100,11 @@ export class RedisTokenStore implements TokenStore {
     await this.redis.set(`${PREFIX_TOKEN}${accessToken}`, JSON.stringify(record), "EX", ttlSeconds);
   }
 
+  async updateTokenRecordIfExists(accessToken: string, record: TokenRecord, ttlSeconds: number): Promise<boolean> {
+    const res = await this.redis.set(`${PREFIX_TOKEN}${accessToken}`, JSON.stringify(record), "EX", ttlSeconds, "XX");
+    return res === "OK";
+  }
+
   async deleteTokenRecord(accessToken: string): Promise<void> {
     await this.redis.del(`${PREFIX_TOKEN}${accessToken}`);
   }
@@ -133,18 +138,18 @@ export class RedisTokenStore implements TokenStore {
   }
 
   // --- API-key validation cache ---
-  async getApiKeyValidation(keyHash: string): Promise<{ userId: string } | null | undefined> {
+  async getApiKeyValidation(keyHash: string): Promise<CachedApiKeyValidationResult | null | undefined> {
     const data = await this.redis.get(`${PREFIX_APIKEY_VCACHE}${keyHash}`);
     if (!data) return undefined;
     try {
-      return JSON.parse(data) as { userId: string } | null;
+      return JSON.parse(data) as CachedApiKeyValidationResult | null;
     } catch {
       // Malformed cache entry — ignore and force re-validation.
       return undefined;
     }
   }
 
-  async setApiKeyValidation(keyHash: string, data: { userId: string } | null, ttlSeconds: number): Promise<void> {
+  async setApiKeyValidation(keyHash: string, data: ApiKeyValidationResult | null, ttlSeconds: number): Promise<void> {
     await this.redis.set(
       `${PREFIX_APIKEY_VCACHE}${keyHash}`,
       JSON.stringify(data),

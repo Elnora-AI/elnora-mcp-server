@@ -12,7 +12,7 @@ const clientMetadataSchema = z.object({
   client_name: textField,
   client_uri: uriField,
   logo_uri: uriField,
-  scope: textField,
+  scope: z.string().max(2048).optional(),
   tos_uri: uriField,
   policy_uri: uriField,
   software_id: textField,
@@ -42,7 +42,7 @@ export function validateClientMetadata(client: unknown, allowHostedClients: bool
     if (parsed.hash) {
       throw new InvalidClientMetadataError("redirect_uri must not contain a fragment");
     }
-    if (parsed.protocol === "http:" && !["localhost", "127.0.0.1"].includes(parsed.hostname)) {
+    if (parsed.protocol === "http:" && !loopbackHosts.includes(parsed.hostname)) {
       throw new InvalidClientMetadataError("HTTP redirect_uri only allowed for localhost");
     }
     if (!allowHostedClients && !loopbackHosts.includes(parsed.hostname)) {

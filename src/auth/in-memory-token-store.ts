@@ -1,4 +1,4 @@
-import { AuthorizationSession, TokenRecord } from "../types.js";
+import { AuthorizationSession, CachedApiKeyValidationResult, ApiKeyValidationResult, TokenRecord } from "../types.js";
 import { TokenStore } from "./token-store.js";
 
 /**
@@ -10,7 +10,7 @@ export class InMemoryTokenStore implements TokenStore {
   private tokenRecords = new Map<string, TokenRecord>();
   private refreshIndex = new Map<string, string>();
   private validationCache = new Map<string, number>();
-  private apiKeyValidations = new Map<string, { userId: string } | null>();
+  private apiKeyValidations = new Map<string, CachedApiKeyValidationResult | null>();
 
   // --- Sessions ---
   async getSession(authCode: string): Promise<AuthorizationSession | undefined> {
@@ -52,6 +52,14 @@ export class InMemoryTokenStore implements TokenStore {
         setTimeout(cleanup, totalMs - MAX_TIMEOUT).unref();
       }, MAX_TIMEOUT).unref();
     }
+  }
+
+  async updateTokenRecordIfExists(accessToken: string, record: TokenRecord, ttlSeconds: number): Promise<boolean> {
+    if (!this.tokenRecords.has(accessToken)) {
+      return false;
+    }
+    await this.setTokenRecord(accessToken, record, ttlSeconds);
+    return true;
   }
 
   async deleteTokenRecord(accessToken: string): Promise<void> {
@@ -96,11 +104,11 @@ export class InMemoryTokenStore implements TokenStore {
   }
 
   // --- API-key validation cache ---
-  async getApiKeyValidation(keyHash: string): Promise<{ userId: string } | null | undefined> {
+  async getApiKeyValidation(keyHash: string): Promise<CachedApiKeyValidationResult | null | undefined> {
     return this.apiKeyValidations.get(keyHash);
   }
 
-  async setApiKeyValidation(keyHash: string, data: { userId: string } | null, ttlSeconds: number): Promise<void> {
+  async setApiKeyValidation(keyHash: string, data: ApiKeyValidationResult | null, ttlSeconds: number): Promise<void> {
     this.apiKeyValidations.set(keyHash, data);
     setTimeout(() => this.apiKeyValidations.delete(keyHash), ttlSeconds * 1000).unref();
   }

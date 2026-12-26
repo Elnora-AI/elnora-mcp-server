@@ -7,13 +7,11 @@ import { createApp } from "../../src/app.js";
 import { InMemoryTokenStore } from "../../src/auth/in-memory-token-store.js";
 import { InMemoryClientsStore } from "../../src/auth/clients-store.js";
 import { ElnoraApiClient } from "../../src/services/elnora-api-client.js";
-import { SIGN_IN_UNAVAILABLE_TOOLS, TOOL_SCOPES } from "../../src/tools/scope-guard.js";
-import { SUPPORTED_SCOPES } from "../../src/constants.js";
 import type { ElnoraConfig } from "../../src/types.js";
 
 /**
- * POST /mcp lists tools per session: a sign-in (OAuth) session leaves out the tools it cannot use, an API-key
- * session lists every tool.
+ * POST /mcp filters tools/list by the credential's real scopes. Sign-in tokens use their granted
+ * OAuth scopes; API keys use the scopes returned by the platform validation endpoint.
  */
 const config: ElnoraConfig = {
   apiUrl: "https://api.example.com",
@@ -56,8 +54,8 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** A valid sign-in access token holding every scope the server offers, as an MCP client requests them. */
-async function seedSignInToken(): Promise<string> {
+/** A valid sign-in access token holding exactly the scopes supplied by the test. */
+async function seedSignInToken(scopes: string[]): Promise<string> {
   const accessToken = crypto.randomBytes(32).toString("base64url");
   const now = Math.floor(Date.now() / 1000);
   await store.setTokenRecord(accessToken, {
@@ -66,7 +64,7 @@ async function seedSignInToken(): Promise<string> {
     platformToken: "platform-token",
     platformRefreshToken: "platform-refresh-token",
     clientId: "sign-in-client",
-    scopes: [...SUPPORTED_SCOPES],
+    scopes,
     expiresAt: now + 3600,
     createdAt: now,
   }, 3600);
@@ -89,33 +87,48 @@ async function listedTools(headers: Record<string, string>): Promise<string[]> {
   return (body.result.tools as Array<{ name: string }>).map((t) => t.name).sort();
 }
 
-describe("POST /mcp tools/list", () => {
-  it("a sign-in session does not list organization-administration, API-key, audit-log or platform-administration tools", async () => {
-    const tools = await listedTools({ Authorization: `Bearer ${await seedSignInToken()}` });
+function apiKey(): string {
+  return `elnora_live_${crypto.randomBytes(16).toString("hex")}`;
+}
 
-    expect(tools).toEqual(Object.keys(TOOL_SCOPES).filter((t) => !SIGN_IN_UNAVAILABLE_TOOLS.has(t)).sort());
-    expect(tools).not.toContain("elnora_audit_list");
-    expect(tools).not.toContain("elnora_orgs_acceptInvite");
+describe("POST /mcp tools/list", () => {
+  it("a sign-in session lists only tools visible to its granted OAuth scopes", async () => {
+    const tools = await listedTools({ Authorization: `Bearer ${await seedSignInToken(["tasks:read"])}` });
+
     expect(tools).toContain("elnora_tasks_list");
-    expect(tools).toContain("elnora_orgs_list");
-    expect(tools).toContain("elnora_orgs_invitationInfo");
+    expect(tools).not.toContain("elnora_files_list");
+    expect(tools).not.toContain("elnora_audit_list");
+    expect(platformPost).not.toHaveBeenCalled();
   });
 
-  it("an API-key session lists every tool", async () => {
+  it("an API-key session uses the real scopes returned by platform validation", async () => {
+    platformPost.mockResolvedValueOnce({ data: { valid: true, userId: "42", organizationId: "org-1", scopes: "tasks:read" } });
+
+    const tools = await listedTools({ "X-API-Key": apiKey() });
+
+    expect(tools).toContain("elnora_tasks_list");
+    expect(tools).not.toContain("elnora_files_list");
+    expect(tools).not.toContain("elnora_audit_list");
+    expect(platformPost).toHaveBeenCalledTimes(1);
+  });
+
+  it("an API-key validation response without scopes fails closed instead of listing every tool", async () => {
     platformPost.mockResolvedValueOnce({ data: { valid: true, userId: "42" } });
 
-    const tools = await listedTools({ "X-API-Key": `elnora_live_${crypto.randomBytes(16).toString("hex")}` });
+    const tools = await listedTools({ "X-API-Key": apiKey() });
 
-    expect(tools).toEqual(Object.keys(TOOL_SCOPES).sort());
-    expect(platformPost).toHaveBeenCalledTimes(1);
+    expect(tools).toContain("elnora_health_check");
+    expect(tools).not.toContain("elnora_tasks_list");
+    expect(tools).not.toContain("elnora_files_list");
+    expect(tools).not.toContain("elnora_audit_list");
   });
 });
 
 describe("POST /mcp tools/call", () => {
-  it("calling a hidden tool by name returns tool-not-found without contacting Elnora", async () => {
+  it("calling a scope-hidden tool by name returns tool-not-found without contacting Elnora", async () => {
     const calls = (["get", "post", "put", "patch", "del"] as const).map((m) => vi.spyOn(ElnoraApiClient.prototype, m));
 
-    const { status, body } = await rpc({ Authorization: `Bearer ${await seedSignInToken()}` }, "tools/call", {
+    const { status, body } = await rpc({ Authorization: `Bearer ${await seedSignInToken(["tasks:read"])}` }, "tools/call", {
       name: "elnora_audit_list",
       arguments: { orgId: crypto.randomUUID() },
     });

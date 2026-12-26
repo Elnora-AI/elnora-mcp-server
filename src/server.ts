@@ -4,7 +4,6 @@ import type { ElnoraApiClient } from "./services/elnora-api-client.js";
 import { registerTaskTools } from "./tools/tasks.js";
 import { registerFileTools } from "./tools/files.js";
 import { registerProtocolTools } from "./tools/protocols.js";
-import { registerProjectTools } from "./tools/projects.js";
 import { registerOrgTools } from "./tools/orgs.js";
 import { registerFolderTools } from "./tools/folders.js";
 import { registerReviewTools } from "./tools/review.js";
@@ -14,9 +13,17 @@ import { registerApiKeyTools } from "./tools/api-keys.js";
 import { registerAuditTools } from "./tools/audit.js";
 import { registerAccountTools } from "./tools/account.js";
 import { registerFeedbackTools } from "./tools/feedback.js";
-import { registerFlagTools } from "./tools/flags.js";
 import { registerHealthTools } from "./tools/health.js";
-import { SIGN_IN_UNAVAILABLE_TOOLS } from "./tools/scope-guard.js";
+import { registerRoutineTools } from "./tools/routines.js";
+import { registerSkillTools } from "./tools/skills.js";
+import { registerCreditsUsageTools } from "./tools/credits-usage.js";
+import { registerSourceTools } from "./tools/sources.js";
+import { registerConnectionTools } from "./tools/connections.js";
+import { registerModelTools } from "./tools/models.js";
+import { registerDesignTools } from "./tools/design.js";
+import { registerSecretTools } from "./tools/secrets.js";
+import { registerBulkTools } from "./tools/bulk.js";
+import { isToolVisibleForScopes } from "./tools/scope-guard.js";
 
 // Hoist to module scope — runs once at import time, not per-request
 const _require = createRequire(import.meta.url);
@@ -29,8 +36,12 @@ export interface RequestContext {
 }
 
 export interface ServerOptions {
-  /** The request is from a sign-in (OAuth) session: tools it cannot use are left out of the tool list. */
+  /** Whether the request came from an OAuth sign-in session (kept for backwards compatibility). */
   signIn?: boolean;
+  /** Explicit scopes override for dynamic tools/list filtering (defaults to getContext().scopes). */
+  scopes?: string[];
+  /** Set false only in unit tests that want every tool visible regardless of scopes. */
+  filterByScope?: boolean;
 }
 
 export function createElnoraServer(
@@ -42,48 +53,69 @@ export function createElnoraServer(
     version,
   });
 
-  if (options.signIn) {
-    hideTools(server, SIGN_IN_UNAVAILABLE_TOOLS);
+  // Dynamic per-request scope filtering for BOTH OAuth and API keys:
+  // tools/list only advertises tools the caller's real platform scopes can actually execute,
+  // dramatically reducing token overhead while keeping least-privilege enforced at discovery time.
+  if (options.filterByScope !== false) {
+    let activeScopes = options.scopes;
+    if (activeScopes === undefined) {
+      try {
+        const ctx = getContext();
+        if (ctx && Array.isArray(ctx.scopes)) {
+          activeScopes = ctx.scopes;
+        }
+      } catch {
+        // Lazy test harness whose getContext() isn't ready until invocation — leave unfiltered.
+      }
+    }
+    if (activeScopes !== undefined) {
+      filterToolsByScopes(server, activeScopes);
+    }
   }
 
   const getClient = () => getContext().client;
 
-  // Core tools — tasks handles messages too (tasks.send + tasks.messages)
+  // Core workspace & agent runtime
   registerTaskTools(server, getClient, getContext);
   registerFileTools(server, getClient, getContext);
-  registerProtocolTools(server, getClient, getContext);
-
-  // Project & org management
-  registerProjectTools(server, getClient, getContext);
-  registerOrgTools(server, getClient, getContext);
   registerFolderTools(server, getClient, getContext);
+  registerProtocolTools(server, getClient, getContext);
   registerReviewTools(server, getClient, getContext);
   registerLibraryTools(server, getClient, getContext);
-
-  // Search & discovery
   registerSearchTools(server, getClient, getContext);
 
-  // Admin & utility
+  // Platform parity domain tools (consolidated action tools for maximum token efficiency)
+  registerRoutineTools(server, getClient, getContext);
+  registerSkillTools(server, getClient, getContext);
+  registerCreditsUsageTools(server, getClient, getContext);
+  registerSourceTools(server, getClient, getContext);
+  registerConnectionTools(server, getClient, getContext);
+  registerModelTools(server, getClient, getContext);
+  registerDesignTools(server, getClient, getContext);
+  registerSecretTools(server, getClient, getContext);
+  registerBulkTools(server, getClient, getContext);
+
+  // Org, account, audit, feedback, utility
+  registerOrgTools(server, getClient, getContext);
   registerApiKeyTools(server, getClient, getContext);
   registerAuditTools(server, getClient, getContext);
   registerAccountTools(server, getClient, getContext);
   registerFeedbackTools(server, getClient, getContext);
-  registerFlagTools(server, getClient, getContext);
   registerHealthTools(server, getClient, getContext);
 
   return server;
 }
 
 /**
- * Leave the named tools out of everything registered after this call. Each one is still registered, so its
- * definition is checked, then removed before the server connects: tools/list never shows it, and calling it by
- * name gets the SDK's "tool not found" error.
+ * Intercept tool registration and immediately remove any tool whose scopes are not satisfied
+ * by the active credential. Keeps every tool definition schema-checked while ensuring tools/list
+ * only sends authorized tools and calling a hidden tool returns the SDK's "tool not found" error.
  */
-function hideTools(server: McpServer, names: ReadonlySet<string>): void {
+function filterToolsByScopes(server: McpServer, grantedScopes: readonly string[]): void {
   const registerTool = server.registerTool.bind(server) as (name: string, ...rest: unknown[]) => RegisteredTool;
   server.registerTool = ((name: string, ...rest: unknown[]) => {
     const tool = registerTool(name, ...rest);
-    if (names.has(name)) {
+    if (!isToolVisibleForScopes(name, grantedScopes)) {
       tool.remove();
     }
     return tool;

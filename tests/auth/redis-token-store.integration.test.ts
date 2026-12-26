@@ -166,9 +166,9 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
 
   describe("API-key validation cache", () => {
     it("round-trips an API-key validation result", async () => {
-      await store.setApiKeyValidation("key-hash-1", { userId: "42" }, 60);
+      await store.setApiKeyValidation("key-hash-1", { userId: "42", organizationId: "org-1", scopes: ["tasks:read"] }, 60);
       const result = await store.getApiKeyValidation("key-hash-1");
-      expect(result).toEqual({ userId: "42" });
+      expect(result).toEqual({ userId: "42", organizationId: "org-1", scopes: ["tasks:read"] });
     });
 
     it("returns undefined for missing entries", async () => {
@@ -184,14 +184,14 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
     });
 
     it("respects TTL", async () => {
-      await store.setApiKeyValidation("key-hash-ttl", { userId: "1" }, 1);
+      await store.setApiKeyValidation("key-hash-ttl", { userId: "1", scopes: [] }, 1);
       await new Promise((r) => setTimeout(r, 1500));
       const result = await store.getApiKeyValidation("key-hash-ttl");
       expect(result).toBeUndefined();
     });
 
     it("deletes on request", async () => {
-      await store.setApiKeyValidation("key-hash-del", { userId: "1" }, 60);
+      await store.setApiKeyValidation("key-hash-del", { userId: "1", scopes: [] }, 60);
       await store.deleteApiKeyValidation("key-hash-del");
       const result = await store.getApiKeyValidation("key-hash-del");
       expect(result).toBeUndefined();

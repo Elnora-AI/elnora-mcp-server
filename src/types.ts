@@ -25,6 +25,19 @@ export interface ElnoraConfig {
   allowHostedClients: boolean;
 }
 
+/** Platform-validated API-key identity and granted scopes. */
+export interface ApiKeyValidationResult {
+  userId: string;
+  organizationId?: string;
+  scopes: string[];
+}
+
+/**
+ * API-key validation as stored in the cache. Entries written before scopes were
+ * propagated may omit them; readers normalize that legacy shape to an empty scope list.
+ */
+export type CachedApiKeyValidationResult = Omit<ApiKeyValidationResult, "scopes"> & { scopes?: unknown };
+
 /** Stored authorization session for PKCE flow */
 export interface AuthorizationSession {
   clientId: string;
@@ -39,10 +52,9 @@ export interface AuthorizationSession {
   /** One-time value bound to the initiating user agent via a cookie — verified on callback (RFC 9700) */
   browserBinding: string;
   /**
-   * Whether the user has approved this client on the consent screen. Loopback clients are set true at
-   * /authorize (no screen). Non-loopback clients start false and are flipped to true only by an
-   * explicit Allow. The callback refuses to deliver a code to a non-loopback redirect unless this is
-   * true. Absent (undefined) on pre-consent sessions and treated as "not consented" for non-loopback.
+   * Whether the user has approved this client on the consent screen. Every client starts false at
+   * /authorize and is flipped to true only by an explicit Allow. The callback refuses to deliver a
+   * code unless this is true. Absent (undefined) on pre-consent sessions is treated as not consented.
    */
   consented?: boolean;
   createdAt: number;

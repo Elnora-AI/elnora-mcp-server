@@ -5,6 +5,7 @@ import { InMemoryTokenStore } from "../../src/auth/in-memory-token-store.js";
 import { InMemoryClientsStore } from "../../src/auth/clients-store.js";
 import type { ElnoraConfig } from "../../src/types.js";
 import { FakePlatform, httpError, networkError, rejectedRefresh } from "../helpers/fake-platform.js";
+import { startConsentedAuthorization } from "./consent-test-utils.js";
 
 vi.mock("axios", () => ({
   default: {
@@ -51,21 +52,17 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-/** Run authorize → platform callback, as a client signing in, up to the code exchange. */
+/** Run authorize → consent → platform callback, as a client signing in, up to the code exchange. */
 async function startSignIn() {
   const registered = await provider.clientsStore.registerClient!({ redirect_uris: ["http://localhost:3000/callback"] });
   const client = { client_id: registered.client_id, redirect_uris: ["http://localhost:3000/callback"] };
-  const redirect = vi.fn();
-  const cookie = vi.fn();
-  await provider.authorize(
+  const flow = await startConsentedAuthorization(
+    provider,
     client,
     { codeChallenge: "challenge", redirectUri: "http://localhost:3000/callback", scopes: ["tasks:read"] },
-    { redirect, cookie, clearCookie: vi.fn() } as never,
   );
-  const login = new URL(redirect.mock.calls[0][0]);
-  const mcpCode = login.searchParams.get("mcp_code")!;
-  await provider.handlePlatformCallback(mcpCode, "platform-code", login.searchParams.get("state")!, cookie.mock.calls[0][1]);
-  return { client, mcpCode };
+  await provider.handlePlatformCallback(flow.mcpCode, "platform-code", flow.platformState, flow.binding);
+  return { client, mcpCode: flow.mcpCode };
 }
 
 /** Run authorize → platform callback → code exchange, as a client signing in. */

@@ -95,7 +95,7 @@ describe("hosted-client consent flow", () => {
       const client = await registerHostedClient(clientsStore);
       const { res, calls } = makeConsentRes();
 
-      await provider.authorize(client, { codeChallenge: "c", redirectUri: HOSTED_REDIRECT, scopes: ["tasks:read", "tasks:write", "api-keys:write"] } as never, res);
+      await provider.authorize(client, { codeChallenge: "c", redirectUri: HOSTED_REDIRECT, scopes: ["tasks:read", "tasks:write", "orgs:write"] } as never, res);
 
       const session = await store.getSession(extractMcpCode(calls.html!));
       expect(session?.scopes).toEqual(["tasks:read"]);
@@ -108,15 +108,6 @@ describe("hosted-client consent flow", () => {
       await provider.authorize(client, { codeChallenge: "c", redirectUri: HOSTED_REDIRECT, scopes: ["tasks:read", "api-keys:read", "audit:read"] } as never, res);
       const session = await store.getSession(extractMcpCode(calls.html!));
       expect(session?.scopes).toEqual(["tasks:read"]);
-    });
-
-    it("drops projects:read (projects were removed from the platform) from a hosted grant", async () => {
-      const client = await registerHostedClient(clientsStore);
-      const { res, calls } = makeConsentRes();
-      await provider.authorize(client, { codeChallenge: "c", redirectUri: HOSTED_REDIRECT, scopes: ["tasks:read", "projects:read"] } as never, res);
-      const session = await store.getSession(extractMcpCode(calls.html!));
-      expect(session?.scopes).toEqual(["tasks:read"]);
-      expect(calls.html).not.toContain("View your projects");
     });
 
     it("rejects a hosted client that requests only write/unavailable scopes", async () => {
@@ -152,6 +143,7 @@ describe("hosted-client consent flow", () => {
       expect(loginUrl.searchParams.get("mcp_code")).toBe(mcpCode);
       expect(loginUrl.searchParams.get("client_id")).toBe("mcp-server");
       expect(loginUrl.searchParams.get("redirect_uri")).toBe("https://mcp.example.com/oauth/callback");
+      expect(loginUrl.searchParams.get("scope")).toBe("tasks:read");
       expect((await store.getSession(mcpCode))?.consented).toBe(true);
     });
 
@@ -227,7 +219,7 @@ describe("hosted-client consent flow", () => {
         consented: false,
         createdAt: Date.now(),
       }, 600);
-      await expect(provider.handlePlatformCallback("manual", "platform-code", "ps", "b")).rejects.toThrow("Redirect URI not permitted");
+      await expect(provider.handlePlatformCallback("manual", "platform-code", "ps", "b")).rejects.toThrow("Authorization was not consented");
     });
 
     it("refuses a consented non-loopback session once the flag is turned off", async () => {
@@ -259,19 +251,39 @@ describe("hosted-client consent flow", () => {
     });
   });
 
-  describe("loopback clients are unaffected", () => {
-    it("redirects straight to platform login with an auto-consented session (no screen)", async () => {
+  describe("loopback clients use the same consent gate", () => {
+    it("renders the consent screen with an unconsented session (no silent redirect)", async () => {
       const client = { client_id: "cli", redirect_uris: ["http://localhost:4000/cb"] };
       const { res, calls } = makeConsentRes();
       await provider.authorize(client, { codeChallenge: "c", redirectUri: "http://localhost:4000/cb", scopes: ["tasks:read"] } as never, res);
 
-      expect(calls.html).toBeUndefined();
-      expect(calls.redirect).toContain("https://platform.example.com/login");
-      const mcpCode = new URL(calls.redirect!).searchParams.get("mcp_code")!;
-      expect((await store.getSession(mcpCode))?.consented).toBe(true);
+      expect(calls.redirect).toBeUndefined();
+      expect(calls.html).toContain("localhost:4000");
+      expect(calls.html).toContain("tasks:read");
+      const mcpCode = extractMcpCode(calls.html!);
+      expect((await store.getSession(mcpCode))?.consented).toBe(false);
     });
 
-    it("delivers to a loopback session even when the consented field is absent (pre-deploy in-flight)", async () => {
+    it("delivers to a loopback redirect only after explicit consent", async () => {
+      const registered = await clientsStore.registerClient!({ redirect_uris: ["http://localhost:4000/cb"] });
+      const client = { client_id: registered.client_id, redirect_uris: ["http://localhost:4000/cb"] };
+      const { res, calls } = makeConsentRes();
+      await provider.authorize(client, { codeChallenge: "c", redirectUri: "http://localhost:4000/cb", scopes: ["tasks:read"], state: "s" } as never, res);
+      const mcpCode = extractMcpCode(calls.html!);
+      const binding = calls.cookie!.value;
+
+      const loginUrl = new URL(await provider.grantConsent(mcpCode, binding));
+      const redirect = new URL(await provider.handlePlatformCallback(
+        mcpCode,
+        "platform-code",
+        loginUrl.searchParams.get("state")!,
+        binding,
+      ));
+      expect(redirect.origin + redirect.pathname).toBe("http://localhost:4000/cb");
+      expect(redirect.searchParams.get("code")).toBe(mcpCode);
+    });
+
+    it("rejects a legacy loopback session whose consented field is absent (pre-deploy in-flight)", async () => {
       const loopbackStore = new InMemoryClientsStore(false);
       const registered = await loopbackStore.registerClient!({ redirect_uris: ["http://localhost:4000/cb"] });
       const p = new ElnoraOAuthProvider(hostedConfig, store, loopbackStore);
@@ -287,9 +299,7 @@ describe("hosted-client consent flow", () => {
         // note: no `consented` field (session created before this change shipped)
       } as never, 300);
 
-      const redirect = new URL(await p.handlePlatformCallback("legacy", "platform-code", "ps", "b"));
-      expect(redirect.origin + redirect.pathname).toBe("http://localhost:4000/cb");
-      expect(redirect.searchParams.get("code")).toBe("legacy");
+      await expect(p.handlePlatformCallback("legacy", "platform-code", "ps", "b")).rejects.toThrow("Authorization was not consented");
     });
   });
 });

@@ -19,7 +19,11 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
     setInterval(() => {
       const now = Math.floor(Date.now() / 1000);
       for (const [id, client] of this.clients) {
-        if (client.client_secret_expires_at && client.client_secret_expires_at < now) {
+        // Public clients have no secret expiry, so use their registration age; this matches the
+        // Redis store's key TTL and prevents unbounded in-memory growth.
+        const expiresAt = client.client_secret_expires_at
+          ?? (client.client_id_issued_at !== undefined ? client.client_id_issued_at + CLIENT_SECRET_TTL_SECONDS : undefined);
+        if (expiresAt && expiresAt < now) {
           this.clients.delete(id);
         }
       }
@@ -39,15 +43,17 @@ export class InMemoryClientsStore implements OAuthRegisteredClientsStore {
     const metadata = validateClientMetadata(client, this.allowHostedClients);
 
     const clientId = crypto.randomUUID();
-    const clientSecret = crypto.randomBytes(32).toString("base64url");
     const now = Math.floor(Date.now() / 1000);
+    const publicClient = metadata.token_endpoint_auth_method === "none";
+    const clientSecret = publicClient ? undefined : crypto.randomBytes(32).toString("base64url");
 
     const registered: OAuthClientInformationFull = {
       ...metadata,
       client_id: clientId,
       client_id_issued_at: now,
-      client_secret: clientSecret,
-      client_secret_expires_at: now + CLIENT_SECRET_TTL_SECONDS,
+      ...(clientSecret
+        ? { client_secret: clientSecret, client_secret_expires_at: now + CLIENT_SECRET_TTL_SECONDS }
+        : {}),
     };
 
     this.clients.set(clientId, registered);

@@ -166,7 +166,7 @@ describe("ElnoraApiClient", () => {
 
       expect(mockPost).toHaveBeenCalledWith(
         "/tasks/task-id/messages",
-        { content: "Hello", fileIds: ["file-1"] },
+        { content: "Hello", referencedFileIds: ["file-1"] },
         { timeout: 120000, headers: {} },
       );
       expect(result).toEqual({ response: "AI reply" });

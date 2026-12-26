@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 vi.mock("axios", () => ({
@@ -35,14 +36,14 @@ describe("validateApiKey caching", () => {
 
   it("hits the platform on first call and serves subsequent calls from cache", async () => {
     vi.mocked(axios.post).mockResolvedValueOnce({
-      data: { valid: true, userId: "42" },
+      data: { valid: true, userId: "42", organizationId: "org-9", scopes: "tasks:read files:read" },
     });
 
     const first = await validateApiKey(testKey, config, store);
     const second = await validateApiKey(testKey, config, store);
 
-    expect(first).toEqual({ userId: "42" });
-    expect(second).toEqual({ userId: "42" });
+    expect(first).toEqual({ userId: "42", organizationId: "org-9", scopes: ["tasks:read", "files:read"] });
+    expect(second).toEqual({ userId: "42", organizationId: "org-9", scopes: ["tasks:read", "files:read"] });
     expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(1);
   });
 
@@ -51,7 +52,7 @@ describe("validateApiKey caching", () => {
       data: { valid: true, user_id: "7" },
     });
     const result = await validateApiKey(testKey, config, store);
-    expect(result).toEqual({ userId: "7" });
+    expect(result).toEqual({ userId: "7", scopes: [] });
   });
 
   it("caches explicit invalid responses for 30 seconds", async () => {
@@ -90,7 +91,7 @@ describe("validateApiKey caching", () => {
       setApiKeyValidation: vi.fn().mockRejectedValue(new Error("redis down")),
     };
     const result = await validateApiKey(testKey, config, brokenStore as never);
-    expect(result).toEqual({ userId: "42" });
+    expect(result).toEqual({ userId: "42", scopes: [] });
     expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(1);
   });
 
@@ -102,7 +103,34 @@ describe("validateApiKey caching", () => {
     vi.mocked(axios.post).mockRejectedValueOnce(failure)
       .mockResolvedValueOnce({ data: { valid: true, userId: "42" } });
     expect(await validateApiKey(testKey, config, store)).toBeNull();
-    expect(await validateApiKey(testKey, config, store)).toEqual({ userId: "42" });
+    expect(await validateApiKey(testKey, config, store)).toEqual({ userId: "42", scopes: [] });
     expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(2);
   });
+
+
+  it("accepts snake_case organization_id and a scope array from the platform response", async () => {
+    vi.mocked(axios.post).mockResolvedValueOnce({
+      data: { valid: true, user_id: "7", organization_id: "org-7", scopes: ["tasks:read", "account:read"] },
+    });
+    const result = await validateApiKey(testKey, config, store);
+    expect(result).toEqual({ userId: "7", organizationId: "org-7", scopes: ["tasks:read", "account:read"] });
+  });
+
+  it("normalizes a legacy cache entry without scopes to an empty, fail-closed scope list", async () => {
+    const keyHash = crypto.createHmac("sha256", config.mcpServiceKey).update(testKey).digest("hex");
+    await store.setApiKeyValidation(keyHash, { userId: "legacy-user" } as never, 90);
+
+    const result = await validateApiKey(testKey, config, store);
+
+    expect(result).toEqual({ userId: "legacy-user", scopes: [] });
+    expect(vi.mocked(axios.post)).not.toHaveBeenCalled();
+  });
+
+  it("fails closed to no scopes when the platform omits or malformed-marks them", async () => {
+    vi.mocked(axios.post).mockResolvedValueOnce({
+      data: { valid: true, userId: "42", scopes: 7 },
+    });
+    expect(await validateApiKey(testKey, config, store)).toEqual({ userId: "42", scopes: [] });
+  });
+
 });

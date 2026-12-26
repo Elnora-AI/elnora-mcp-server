@@ -1,6 +1,6 @@
 import axios from "axios";
 import crypto from "node:crypto";
-import type { ElnoraConfig } from "../types.js";
+import type { ApiKeyValidationResult, ElnoraConfig } from "../types.js";
 import type { TokenStore } from "./token-store.js";
 import { logAuthEvent } from "../middleware/tool-logging.js";
 import { isElnoraApiKey } from "./api-key-header.js";
@@ -26,6 +26,24 @@ function deriveCacheKey(credential: string, secret: string): string {
 }
 
 /**
+ * Parse the platform's scope representation. OAuth scope strings are space-delimited, while newer
+ * platform responses may already provide an array. Anything malformed becomes an empty list so
+ * downstream scope enforcement fails closed rather than inheriting ambient authority.
+ */
+function parsePlatformScopes(value: unknown): string[] {
+  if (typeof value === "string") {
+    return value.split(/\s+/).filter(Boolean);
+  }
+  if (Array.isArray(value)) {
+    return value
+      .filter((scope): scope is string => typeof scope === "string")
+      .map((scope) => scope.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+/**
  * Validate an API key against the Elnora platform.
  *
  * Uses a short-lived cache (TTL {@link CACHE_TTL_SECONDS}s) keyed by an
@@ -41,14 +59,18 @@ export async function validateApiKey(
   token: string,
   config: ElnoraConfig,
   store: Pick<TokenStore, "getApiKeyValidation" | "setApiKeyValidation">,
-): Promise<{ userId: string } | null> {
+): Promise<ApiKeyValidationResult | null> {
   if (!isElnoraApiKey(token)) return null;
 
   const keyHash = deriveCacheKey(token, config.mcpServiceKey);
 
   try {
     const cached = await store.getApiKeyValidation(keyHash);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      // Backwards compatibility: entries written before scopes were cached only have userId.
+      // They normalize to [], which intentionally fails closed until the cache entry expires.
+      return cached === null ? null : { ...cached, scopes: parsePlatformScopes(cached.scopes) };
+    }
   } catch (err) {
     logAuthEvent("api_key_cache_error", "unknown", {
       error: err instanceof Error ? err.message : "Unknown error",
@@ -64,7 +86,15 @@ export async function validateApiKey(
     );
     // Platform response may use camelCase (.NET default) or snake_case.
     const userId = validation.data.user_id ?? validation.data.userId;
-    const result = validation.data.valid === true && userId ? { userId: String(userId) } : null;
+    const organization = validation.data.organization_id ?? validation.data.organizationId;
+    const organizationId = organization === undefined || organization === null || organization === "" ? undefined : String(organization);
+    const result = validation.data.valid === true && userId
+      ? {
+          userId: String(userId),
+          ...(organizationId ? { organizationId } : {}),
+          scopes: parsePlatformScopes(validation.data.scopes),
+        }
+      : null;
     if (result || validation.data.valid === false) {
       try {
         await store.setApiKeyValidation(keyHash, result, result ? CACHE_TTL_SECONDS : INVALID_CACHE_TTL_SECONDS);

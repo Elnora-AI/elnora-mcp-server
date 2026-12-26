@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { InvalidScopeError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { ElnoraOAuthProvider } from "../../src/auth/provider.js";
 import { InMemoryTokenStore } from "../../src/auth/in-memory-token-store.js";
 import { InMemoryClientsStore } from "../../src/auth/clients-store.js";
 import type { ElnoraConfig } from "../../src/types.js";
+import { startAuthorization, startConsentedAuthorization } from "./consent-test-utils.js";
 
 vi.mock("axios", () => ({
   default: {
@@ -27,13 +29,38 @@ const config: ElnoraConfig = {
   allowHostedClients: false,
 };
 
+const REDIRECT = "http://localhost:3000/callback";
+
 describe("ElnoraOAuthProvider", () => {
   let provider: ElnoraOAuthProvider;
+  let tokenStore: InMemoryTokenStore;
 
   beforeEach(() => {
     vi.clearAllMocks();
-    provider = new ElnoraOAuthProvider(config, new InMemoryTokenStore(), new InMemoryClientsStore());
+    tokenStore = new InMemoryTokenStore();
+    provider = new ElnoraOAuthProvider(config, tokenStore, new InMemoryClientsStore());
   });
+
+  async function registerLoopbackClient(extra: Record<string, unknown> = {}) {
+    const registered = await provider.clientsStore.registerClient!({
+      redirect_uris: [REDIRECT],
+      ...extra,
+    });
+    return {
+      client_id: registered.client_id,
+      redirect_uris: [REDIRECT],
+      ...(extra.scope ? { scope: extra.scope } : {}),
+    };
+  }
+
+  function authParams(overrides: Record<string, unknown> = {}) {
+    return {
+      codeChallenge: "challenge",
+      redirectUri: REDIRECT,
+      scopes: ["tasks:read"],
+      ...overrides,
+    };
+  }
 
   describe("clientsStore", () => {
     it("exposes a clients store that supports registration", () => {
@@ -44,55 +71,43 @@ describe("ElnoraOAuthProvider", () => {
   });
 
   describe("authorize", () => {
-    it("redirects to the platform login URL with mcp_code", async () => {
-      const client = {
-        client_id: "test-client",
-        redirect_uris: ["http://localhost:3000/callback"],
-      };
-      const params = {
-        codeChallenge: "test-challenge",
-        redirectUri: "http://localhost:3000/callback",
-        scopes: ["tasks:read"],
-        state: "test-state",
-      };
-      const redirectFn = vi.fn();
-      const cookieFn = vi.fn();
-      const res = { redirect: redirectFn, cookie: cookieFn, clearCookie: vi.fn() } as never;
+    it("renders the consent page for loopback clients instead of silently redirecting", async () => {
+      const client = await registerLoopbackClient();
+      const flow = await startAuthorization(provider, client, authParams({ state: "test-state" }));
 
-      await provider.authorize(client, params, res);
+      expect(flow.redirectFn).not.toHaveBeenCalled();
+      expect(flow.html).toContain("localhost:3000");
+      expect(flow.html).toContain("tasks:read");
+      expect(flow.html).toContain(flow.mcpCode);
+      expect(flow.setHeaderFn).toHaveBeenCalledWith("Content-Security-Policy", expect.stringContaining("default-src 'none'"));
+      expect(flow.binding).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    });
 
-      expect(redirectFn).toHaveBeenCalledTimes(1);
-      const redirectUrl = new URL(redirectFn.mock.calls[0][0]);
-      expect(redirectUrl.origin).toBe("https://platform.example.com");
-      expect(redirectUrl.pathname).toBe("/login");
-      expect(redirectUrl.searchParams.get("mcp_code")).toBeDefined();
-      expect(redirectUrl.searchParams.get("redirect_uri")).toBe("https://mcp.example.com/oauth/callback");
-      expect(redirectUrl.searchParams.get("client_id")).toBe("mcp-server");
+    it("after Allow, redirects to platform login with the exact granted scopes", async () => {
+      const client = await registerLoopbackClient();
+      const flow = await startConsentedAuthorization(provider, client, authParams({ scopes: ["tasks:read", "files:read"] }));
+
+      expect(flow.loginUrl.origin).toBe("https://platform.example.com");
+      expect(flow.loginUrl.pathname).toBe("/login");
+      expect(flow.loginUrl.searchParams.get("mcp_code")).toBe(flow.mcpCode);
+      expect(flow.loginUrl.searchParams.get("redirect_uri")).toBe("https://mcp.example.com/oauth/callback");
+      expect(flow.loginUrl.searchParams.get("client_id")).toBe("mcp-server");
+      expect(flow.loginUrl.searchParams.get("scope")).toBe("tasks:read files:read");
     });
   });
 
   describe("challengeForAuthorizationCode", () => {
     it("returns the stored code challenge after authorize", async () => {
-      const client = { client_id: "test-client", redirect_uris: ["http://localhost:3000/callback"] };
-      const params = {
-        codeChallenge: "my-challenge-value",
-        redirectUri: "http://localhost:3000/callback",
-      };
-      const redirectFn = vi.fn();
-      const cookieFn = vi.fn();
-      const res = { redirect: redirectFn, cookie: cookieFn, clearCookie: vi.fn() } as never;
+      const client = await registerLoopbackClient();
+      const flow = await startAuthorization(provider, client, authParams({ codeChallenge: "my-challenge-value", scopes: undefined }));
 
-      await provider.authorize(client, params, res);
-      const redirectUrl = new URL(redirectFn.mock.calls[0][0]);
-      const mcpCode = redirectUrl.searchParams.get("mcp_code")!;
-
-      const challenge = await provider.challengeForAuthorizationCode(client, mcpCode);
+      const challenge = await provider.challengeForAuthorizationCode(client as never, flow.mcpCode);
       expect(challenge).toBe("my-challenge-value");
     });
 
     it("throws for invalid authorization code", async () => {
       const client = { client_id: "test-client", redirect_uris: [] };
-      await expect(provider.challengeForAuthorizationCode(client, "invalid")).rejects.toThrow(
+      await expect(provider.challengeForAuthorizationCode(client as never, "invalid")).rejects.toThrow(
         "Invalid or expired authorization code",
       );
     });
@@ -100,116 +115,55 @@ describe("ElnoraOAuthProvider", () => {
 
   describe("exchangeAuthorizationCode", () => {
     it("exchanges code for tokens via platform and issues MCP tokens", async () => {
-      const registered = await provider.clientsStore.registerClient!({
-        redirect_uris: ["http://localhost:3000/callback"],
-      });
-      const client = { client_id: registered.client_id, redirect_uris: ["http://localhost:3000/callback"] };
-      const params = {
-        codeChallenge: "challenge",
-        redirectUri: "http://localhost:3000/callback",
-        scopes: ["tasks:read"],
-      };
-      const redirectFn = vi.fn();
-      const cookieFn = vi.fn();
-      const res = { redirect: redirectFn, cookie: cookieFn, clearCookie: vi.fn() } as never;
+      const client = await registerLoopbackClient();
+      const flow = await startConsentedAuthorization(provider, client, authParams());
+      await provider.handlePlatformCallback(flow.mcpCode, "platform-auth-code", flow.platformState, flow.binding);
 
-      await provider.authorize(client, params, res);
-      const redirectUrl = new URL(redirectFn.mock.calls[0][0]);
-      const mcpCode = redirectUrl.searchParams.get("mcp_code")!;
-
-      // Simulate platform callback (same browser → presents the binding cookie set at authorize)
-      const platformState = redirectUrl.searchParams.get("state")!;
-      const binding = cookieFn.mock.calls[0][1] as string;
-      await provider.handlePlatformCallback(mcpCode, "platform-auth-code", platformState, binding);
-
-      // Mock platform token exchange
       vi.mocked(axios.post).mockResolvedValueOnce({
         data: { access_token: "platform-token-123" },
       });
 
-      const tokens = await provider.exchangeAuthorizationCode(client, mcpCode, undefined, "http://localhost:3000/callback");
+      const tokens = await provider.exchangeAuthorizationCode(client as never, flow.mcpCode, undefined, REDIRECT);
 
       expect(tokens.access_token).toBeDefined();
       expect(tokens.refresh_token).toBeDefined();
       expect(tokens.token_type).toBe("Bearer");
-      // Ends a margin before the platform token it carries
       expect(tokens.expires_in).toBeLessThanOrEqual(3600 - 300);
       expect(tokens.expires_in).toBeGreaterThan(3600 - 300 - 5);
     });
 
     it("throws for invalid authorization code", async () => {
       const client = { client_id: "test-client", redirect_uris: [] };
-      await expect(provider.exchangeAuthorizationCode(client, "invalid")).rejects.toThrow(
+      await expect(provider.exchangeAuthorizationCode(client as never, "invalid")).rejects.toThrow(
         "Invalid or expired authorization code",
       );
     });
 
     it("throws when platform callback not completed", async () => {
-      const registered = await provider.clientsStore.registerClient!({
-        redirect_uris: ["http://localhost:3000/callback"],
-      });
-      const client = { client_id: registered.client_id, redirect_uris: ["http://localhost:3000/callback"] };
-      const params = {
-        codeChallenge: "challenge",
-        redirectUri: "http://localhost:3000/callback",
-      };
-      const redirectFn = vi.fn();
-      const cookieFn = vi.fn();
-      const res = { redirect: redirectFn, cookie: cookieFn, clearCookie: vi.fn() } as never;
+      const client = await registerLoopbackClient();
+      const flow = await startAuthorization(provider, client, authParams({ scopes: undefined }));
 
-      await provider.authorize(client, params, res);
-      const redirectUrl = new URL(redirectFn.mock.calls[0][0]);
-      const mcpCode = redirectUrl.searchParams.get("mcp_code")!;
-
-      // Do NOT call handlePlatformCallback — simulate missing platform auth
-      await expect(provider.exchangeAuthorizationCode(client, mcpCode, undefined, "http://localhost:3000/callback")).rejects.toThrow(
+      await expect(provider.exchangeAuthorizationCode(client as never, flow.mcpCode, undefined, REDIRECT)).rejects.toThrow(
         "Platform authentication not completed",
       );
     });
 
     it("throws when redirect_uri does not match authorization request", async () => {
-      const registered = await provider.clientsStore.registerClient!({
-        redirect_uris: ["http://localhost:3000/callback"],
-      });
-      const client = { client_id: registered.client_id, redirect_uris: ["http://localhost:3000/callback"] };
-      const params = {
-        codeChallenge: "challenge",
-        redirectUri: "http://localhost:3000/callback",
-        scopes: ["tasks:read"],
-      };
-      const redirectFn = vi.fn();
-      const cookieFn = vi.fn();
-      const res = { redirect: redirectFn, cookie: cookieFn, clearCookie: vi.fn() } as never;
-
-      await provider.authorize(client, params, res);
-      const redirectUrl = new URL(redirectFn.mock.calls[0][0]);
-      const mcpCode = redirectUrl.searchParams.get("mcp_code")!;
-
-      const platformState2 = redirectUrl.searchParams.get("state")!;
-      const binding = cookieFn.mock.calls[0][1] as string;
-      await provider.handlePlatformCallback(mcpCode, "platform-auth-code", platformState2, binding);
+      const client = await registerLoopbackClient();
+      const flow = await startConsentedAuthorization(provider, client, authParams());
+      await provider.handlePlatformCallback(flow.mcpCode, "platform-auth-code", flow.platformState, flow.binding);
 
       await expect(
-        provider.exchangeAuthorizationCode(client, mcpCode, undefined, "http://evil.example.com/callback"),
+        provider.exchangeAuthorizationCode(client as never, flow.mcpCode, undefined, "http://evil.example.com/callback"),
       ).rejects.toThrow("redirect_uri does not match the authorization request");
     });
 
     it("throws when client_id doesn't match", async () => {
-      const client1 = { client_id: "client-1", redirect_uris: ["http://localhost:3000/callback"] };
+      const client1 = await registerLoopbackClient();
       const client2 = { client_id: "client-2", redirect_uris: [] };
-      const params = {
-        codeChallenge: "challenge",
-        redirectUri: "http://localhost:3000/callback",
-      };
-      const redirectFn = vi.fn();
-      const cookieFn = vi.fn();
-      const res = { redirect: redirectFn, cookie: cookieFn, clearCookie: vi.fn() } as never;
+      const flow = await startAuthorization(provider, client1, authParams({ scopes: undefined }));
 
-      await provider.authorize(client1, params, res);
-      const redirectUrl = new URL(redirectFn.mock.calls[0][0]);
-      const mcpCode = redirectUrl.searchParams.get("mcp_code")!;
-
-      await expect(provider.exchangeAuthorizationCode(client2, mcpCode)).rejects.toThrow(
+      await expect(provider.exchangeAuthorizationCode(client2 as never, flow.mcpCode)).rejects.toThrow(
         "Authorization code was not issued to this client",
       );
     });
@@ -225,32 +179,27 @@ describe("ElnoraOAuthProvider", () => {
     it("does not throw for unknown token (idempotent)", async () => {
       const client = { client_id: "test-client", redirect_uris: [] };
       await expect(
-        provider.revokeToken(client, { token: "unknown", token_type_hint: "access_token" }),
+        provider.revokeToken(client as never, { token: "unknown", token_type_hint: "access_token" }),
       ).resolves.not.toThrow();
     });
   });
 
   describe("authorize — edge cases", () => {
     it("rejects when codeChallenge is missing (PKCE mandatory)", async () => {
-      const client = { client_id: "test-client", redirect_uris: ["http://localhost:3000/callback"] };
-      const params = { redirectUri: "http://localhost:3000/callback", scopes: ["tasks:read"] };
+      const client = { client_id: "test-client", redirect_uris: [REDIRECT] };
+      const params = { redirectUri: REDIRECT, scopes: ["tasks:read"] };
       const res = { redirect: vi.fn() } as never;
 
-      await expect(provider.authorize(client, params as never, res)).rejects.toThrow(
+      await expect(provider.authorize(client as never, params as never, res)).rejects.toThrow(
         "PKCE code_challenge is required",
       );
     });
 
     it("rejects unsupported scopes", async () => {
-      const client = { client_id: "test-client", redirect_uris: ["http://localhost:3000/callback"] };
-      const params = {
-        codeChallenge: "challenge",
-        redirectUri: "http://localhost:3000/callback",
-        scopes: ["tasks:read", "evil:scope"],
-      };
+      const client = { client_id: "test-client", redirect_uris: [REDIRECT] };
       const res = { redirect: vi.fn() } as never;
 
-      await expect(provider.authorize(client, params, res)).rejects.toThrow(
+      await expect(provider.authorize(client as never, authParams({ scopes: ["tasks:read", "evil:scope"] }) as never, res)).rejects.toThrow(
         "Unsupported scopes requested: evil:scope",
       );
     });
@@ -265,7 +214,31 @@ describe("ElnoraOAuthProvider", () => {
       };
       const res = { redirect: vi.fn() } as never;
 
-      await expect(provider.authorize(client, params, res)).rejects.toThrow("must be a loopback address");
+      await expect(provider.authorize(client as never, params as never, res)).rejects.toThrow("must be a loopback address");
+    });
+
+    it("rejects a requested scope outside the client's DCR-registered scope with invalid_scope", async () => {
+      const client = {
+        client_id: "scoped-client",
+        redirect_uris: [REDIRECT],
+        scope: "tasks:read files:read",
+      };
+      const res = { redirect: vi.fn() } as never;
+
+      const attempt = provider.authorize(client as never, authParams({ scopes: ["tasks:read", "tasks:write"] }) as never, res);
+      await expect(attempt).rejects.toBeInstanceOf(InvalidScopeError);
+      await expect(attempt).rejects.toThrow("not registered for this client");
+    });
+
+    it("allows a requested scope inside the client's DCR-registered scope", async () => {
+      const client = {
+        client_id: "scoped-client",
+        redirect_uris: [REDIRECT],
+        scope: "tasks:read files:read",
+      };
+
+      const flow = await startAuthorization(provider, client, authParams({ scopes: ["files:read"] }));
+      expect(flow.html).toContain("files:read");
     });
   });
 
@@ -280,7 +253,7 @@ describe("ElnoraOAuthProvider", () => {
       const tokenStore = new InMemoryTokenStore();
       const clientsStore = new InMemoryClientsStore();
       const p = new ElnoraOAuthProvider(config, tokenStore, clientsStore);
-      const registered = await clientsStore.registerClient!({ redirect_uris: ["http://localhost:3000/callback"] });
+      const registered = await clientsStore.registerClient!({ redirect_uris: [REDIRECT] });
       // Simulate a client whose redirect_uri predates the loopback restriction.
       const stored = await clientsStore.getClient(registered.client_id);
       stored!.redirect_uris = ["https://attacker.example.com/cb"];
@@ -296,6 +269,7 @@ describe("ElnoraOAuthProvider", () => {
           state: "cli-state",
           platformState,
           browserBinding: "test-binding",
+          consented: true,
           createdAt: Date.now(),
         },
         300,
@@ -306,111 +280,71 @@ describe("ElnoraOAuthProvider", () => {
       ).rejects.toThrow("Redirect URI not permitted");
     });
 
+    it("refuses a loopback session that was never consented", async () => {
+      const client = await registerLoopbackClient();
+      const flow = await startAuthorization(provider, client, authParams());
+      const sessionState = flow.loginUrl?.searchParams.get("state");
+
+      // The user has not clicked Allow; even a correct platform state/binding cannot deliver a code.
+      const session = await tokenStore.getSession(flow.mcpCode);
+      expect(sessionState).toBeUndefined();
+      expect(session).toBeDefined();
+      await expect(
+        provider.handlePlatformCallback(flow.mcpCode, "platform-code", session!.platformState, flow.binding),
+      ).rejects.toThrow("Authorization was not consented");
+    });
+
     it("throws on state mismatch (CSRF protection)", async () => {
-      const registered = await provider.clientsStore.registerClient!({
-        redirect_uris: ["http://localhost:3000/callback"],
-      });
-      const client = { client_id: registered.client_id, redirect_uris: ["http://localhost:3000/callback"] };
-      const params = {
-        codeChallenge: "challenge",
-        redirectUri: "http://localhost:3000/callback",
-        state: "my-state",
-      };
-      const redirectFn = vi.fn();
-      const cookieFn = vi.fn();
-      const res = { redirect: redirectFn, cookie: cookieFn, clearCookie: vi.fn() } as never;
+      const client = await registerLoopbackClient();
+      const flow = await startAuthorization(provider, client, authParams({ state: "my-state", scopes: undefined }));
 
-      await provider.authorize(client, params, res);
-      const loginUrl = new URL(redirectFn.mock.calls[0][0]);
-      const mcpCode = loginUrl.searchParams.get("mcp_code")!;
-
-      await expect(provider.handlePlatformCallback(mcpCode, "platform-code", "wrong-state")).rejects.toThrow(
+      await expect(provider.handlePlatformCallback(flow.mcpCode, "platform-code", "wrong-state")).rejects.toThrow(
         "State parameter mismatch",
       );
     });
 
     it("throws on empty platform code", async () => {
-      const registered = await provider.clientsStore.registerClient!({
-        redirect_uris: ["http://localhost:3000/callback"],
-      });
-      const client = { client_id: registered.client_id, redirect_uris: ["http://localhost:3000/callback"] };
-      const params = {
-        codeChallenge: "challenge",
-        redirectUri: "http://localhost:3000/callback",
-      };
-      const redirectFn = vi.fn();
-      const cookieFn = vi.fn();
-      const res = { redirect: redirectFn, cookie: cookieFn, clearCookie: vi.fn() } as never;
+      const client = await registerLoopbackClient();
+      const flow = await startConsentedAuthorization(provider, client, authParams({ scopes: undefined }));
 
-      await provider.authorize(client, params, res);
-      const loginUrl = new URL(redirectFn.mock.calls[0][0]);
-      const mcpCode = loginUrl.searchParams.get("mcp_code")!;
-      const platformState = loginUrl.searchParams.get("state")!;
-
-      const binding = cookieFn.mock.calls[0][1] as string;
-      await expect(provider.handlePlatformCallback(mcpCode, "", platformState, binding)).rejects.toThrow(
+      await expect(provider.handlePlatformCallback(flow.mcpCode, "", flow.platformState, flow.binding)).rejects.toThrow(
         "Platform authorization code is empty",
       );
     });
 
-    it("builds redirect URL with code and state", async () => {
-      const registered = await provider.clientsStore.registerClient!({
-        redirect_uris: ["http://localhost:3000/callback"],
-      });
-      const client = { client_id: registered.client_id, redirect_uris: ["http://localhost:3000/callback"] };
-      const params = {
-        codeChallenge: "challenge",
-        redirectUri: "http://localhost:3000/callback",
-        state: "my-state",
-      };
-      const redirectFn = vi.fn();
-      const cookieFn = vi.fn();
-      const res = { redirect: redirectFn, cookie: cookieFn, clearCookie: vi.fn() } as never;
+    it("builds redirect URL with code and state after consent", async () => {
+      const client = await registerLoopbackClient();
+      const flow = await startConsentedAuthorization(provider, client, authParams({ state: "my-state", scopes: undefined }));
 
-      await provider.authorize(client, params, res);
-      const loginUrl = new URL(redirectFn.mock.calls[0][0]);
-      const mcpCode = loginUrl.searchParams.get("mcp_code")!;
-      const platformState = loginUrl.searchParams.get("state")!;
-
-      const binding = cookieFn.mock.calls[0][1] as string;
-      const redirectUrl = await provider.handlePlatformCallback(mcpCode, "platform-code", platformState, binding);
+      const redirectUrl = await provider.handlePlatformCallback(flow.mcpCode, "platform-code", flow.platformState, flow.binding);
       const parsed = new URL(redirectUrl);
 
       expect(parsed.origin).toBe("http://localhost:3000");
       expect(parsed.pathname).toBe("/callback");
-      expect(parsed.searchParams.get("code")).toBe(mcpCode);
+      expect(parsed.searchParams.get("code")).toBe(flow.mcpCode);
       expect(parsed.searchParams.get("state")).toBe("my-state");
     });
   });
 
   describe("handlePlatformCallback — user-agent binding (RFC 9700)", () => {
-    async function startFlow() {
-      const registered = await provider.clientsStore.registerClient!({
-        redirect_uris: ["http://localhost:3000/callback"],
-      });
-      const client = { client_id: registered.client_id, redirect_uris: ["http://localhost:3000/callback"] };
-      const params = { codeChallenge: "challenge", redirectUri: "http://localhost:3000/callback", state: "cli-state" };
-      const redirectFn = vi.fn();
-      const cookieFn = vi.fn();
-      const res = { redirect: redirectFn, cookie: cookieFn, clearCookie: vi.fn() } as never;
-      await provider.authorize(client, params as never, res);
-      const url = new URL(redirectFn.mock.calls[0][0]);
+    async function startFlow(scopes?: string[]) {
+      const client = await registerLoopbackClient();
+      const flow = await startAuthorization(provider, client, authParams({ state: "cli-state", scopes }));
       return {
         client,
-        mcpCode: url.searchParams.get("mcp_code")!,
-        platformState: url.searchParams.get("state")!,
-        binding: cookieFn.mock.calls[0][1] as string,
-        cookieName: cookieFn.mock.calls[0][0] as string,
-        cookieOpts: cookieFn.mock.calls[0][2] as Record<string, unknown>,
+        ...flow,
+        platformState: (await tokenStore.getSession(flow.mcpCode))!.platformState,
+        cookieName: flow.cookieFn.mock.calls[0][0] as string,
+        cookieOpts: flow.cookieFn.mock.calls[0][2] as Record<string, unknown>,
       };
     }
 
     it("authorize sets a host-locked, HttpOnly, SameSite=Lax session binding cookie", async () => {
       const { cookieName, cookieOpts, binding } = await startFlow();
-      expect(cookieName).toBe("__Host-mcp_authz_binding"); // https config → __Host- prefix
-      expect(binding).toMatch(/^[A-Za-z0-9_-]{43}$/); // 32 random bytes, base64url
+      expect(cookieName).toBe("__Host-mcp_authz_binding");
+      expect(binding).toMatch(/^[A-Za-z0-9_-]{43}$/);
       expect(cookieOpts).toMatchObject({ httpOnly: true, sameSite: "lax", secure: true, path: "/" });
-      expect(cookieOpts.maxAge).toBeUndefined(); // session cookie — server-side TTL is the gate
+      expect(cookieOpts.maxAge).toBeUndefined();
     });
 
     it("rejects when the binding cookie is ABSENT", async () => {
@@ -434,21 +368,20 @@ describe("ElnoraOAuthProvider", () => {
       ).rejects.toThrow("Authorization session could not be verified");
     });
 
-    it("accepts when the binding cookie MATCHES (same browser)", async () => {
+    it("accepts when the binding cookie MATCHES (same browser) and consent was granted", async () => {
       const { mcpCode, platformState, binding } = await startFlow();
+      await provider.grantConsent(mcpCode, binding);
       const redirectUrl = await provider.handlePlatformCallback(mcpCode, "platform-code", platformState, binding);
       expect(new URL(redirectUrl).searchParams.get("code")).toBe(mcpCode);
     });
 
     it("does NOT bind the platform code when the binding fails (single-mutation invariant)", async () => {
       const { client, mcpCode, platformState } = await startFlow();
-      // A rejected callback (wrong binding) must not store the platform code...
       await expect(
         provider.handlePlatformCallback(mcpCode, "unbound-platform-code", platformState, "wrong"),
       ).rejects.toThrow("Authorization session could not be verified");
-      // ...so a subsequent token exchange still reports the platform step as not completed.
       await expect(
-        provider.exchangeAuthorizationCode(client, mcpCode, undefined, "http://localhost:3000/callback"),
+        provider.exchangeAuthorizationCode(client as never, mcpCode, undefined, REDIRECT),
       ).rejects.toThrow("Platform authentication not completed");
     });
   });

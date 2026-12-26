@@ -1,9 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { InvalidGrantError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { ElnoraOAuthProvider } from "../../src/auth/provider.js";
 import { InMemoryTokenStore } from "../../src/auth/in-memory-token-store.js";
 import { InMemoryClientsStore } from "../../src/auth/clients-store.js";
 import type { ElnoraConfig } from "../../src/types.js";
 import { httpError, rejectedRefresh } from "../helpers/fake-platform.js";
+import { startConsentedAuthorization } from "./consent-test-utils.js";
 
 vi.mock("axios", () => ({
   default: {
@@ -45,17 +47,9 @@ async function issueTokens(provider: ElnoraOAuthProvider) {
     redirectUri: "http://localhost:3000/callback",
     scopes: ["tasks:read"],
   };
-  const redirectFn = vi.fn();
-  const cookieFn = vi.fn();
-  const res = { redirect: redirectFn, cookie: cookieFn, clearCookie: vi.fn() } as never;
-
-  await provider.authorize(client, params, res);
-  const redirectUrl = new URL(redirectFn.mock.calls[0][0]);
-  const mcpCode = redirectUrl.searchParams.get("mcp_code")!;
-
-  const platformState = redirectUrl.searchParams.get("state")!;
-  const browserBinding = cookieFn.mock.calls[0][1] as string;
-  await provider.handlePlatformCallback(mcpCode, "platform-auth-code", platformState, browserBinding);
+  const flow = await startConsentedAuthorization(provider, client, params);
+  const mcpCode = flow.mcpCode;
+  await provider.handlePlatformCallback(mcpCode, "platform-auth-code", flow.platformState, flow.binding);
 
   vi.mocked(axios.post).mockResolvedValueOnce({
     data: { access_token: "platform-token-123", refresh_token: "platform-refresh-token-123" },
@@ -187,6 +181,31 @@ describe("ElnoraOAuthProvider — advanced flows", () => {
       expect(newTokens.expires_in).toBeLessThanOrEqual(3600 - 300);
     });
 
+    it("aborts without minting tokens when the grant is revoked during the platform refresh", async () => {
+      const { tokens, client } = await issueTokens(provider);
+
+      let renewalStarted!: () => void;
+      let finishRenewal!: () => void;
+      const started = new Promise<void>((resolve) => { renewalStarted = resolve; });
+      const gate = new Promise<void>((resolve) => { finishRenewal = resolve; });
+      vi.mocked(axios.post).mockImplementationOnce(async () => {
+        renewalStarted();
+        await gate;
+        return platformRenewal;
+      });
+
+      const exchange = provider.exchangeRefreshToken(client, tokens.refresh_token!);
+      await started;
+
+      // Revocation deletes the refresh index first. When the platform answer then arrives, the exchange
+      // must notice that the grant is gone instead of minting replacement MCP tokens.
+      await provider.revokeToken(client, { token: tokens.refresh_token!, token_type_hint: "refresh_token" });
+      finishRenewal();
+
+      await expect(exchange).rejects.toBeInstanceOf(InvalidGrantError);
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow("Invalid refresh token");
+    });
+
     it("invalidates old refresh token after rotation", async () => {
       const { tokens, client } = await issueTokens(provider);
 
@@ -247,19 +266,12 @@ describe("ElnoraOAuthProvider — advanced flows", () => {
         redirectUri: "http://localhost:3000/callback",
         scopes: ["tasks:read"],
       };
-      const redirectFn = vi.fn();
-      const cookieFn = vi.fn();
-      const res = { redirect: redirectFn, cookie: cookieFn, clearCookie: vi.fn() } as never;
+      const flow = await startConsentedAuthorization(provider, client, params);
+      const mcpCode = flow.mcpCode;
 
-      await provider.authorize(client, params, res);
-      const redirectUrl = new URL(redirectFn.mock.calls[0][0]);
-      const mcpCode = redirectUrl.searchParams.get("mcp_code")!;
-      const platformState = redirectUrl.searchParams.get("state")!;
-      const browserBinding = cookieFn.mock.calls[0][1] as string;
+      await provider.handlePlatformCallback(mcpCode, "platform-code-1", flow.platformState, flow.binding);
 
-      await provider.handlePlatformCallback(mcpCode, "platform-code-1", platformState, browserBinding);
-
-      await expect(provider.handlePlatformCallback(mcpCode, "platform-code-2", platformState, browserBinding)).rejects.toThrow(
+      await expect(provider.handlePlatformCallback(mcpCode, "platform-code-2", flow.platformState, flow.binding)).rejects.toThrow(
         "Authorization callback already processed",
       );
     });

@@ -1,11 +1,11 @@
 import { RequestContext } from "../server.js";
-import { checkToolScopes, TOOL_SCOPES } from "./scope-guard.js";
+import { checkToolScopes, getRequiredScopesForCall, TOOL_SCOPES } from "./scope-guard.js";
 import { logToolInvocation } from "../middleware/tool-logging.js";
 import { formatToolResult } from "../services/response-formatter.js";
 
 /**
  * Wraps a tool handler with scope enforcement, invocation logging, and
- * token-efficient response formatting (compact/fields post-processing).
+ * token-efficient response formatting (default compact=true + fields projection + JSON-valid truncation).
  *
  * CoSAI MCP-T2 (scope enforcement) + MCP-T12 (audit logging).
  */
@@ -15,10 +15,10 @@ export function withGuard<T extends Record<string, unknown>>(
   handler: (params: T) => Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }>,
 ): (params: T) => Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }> {
   return async (params: T) => {
-    const requiredScopes = TOOL_SCOPES[toolName];
+    const baseRequired = TOOL_SCOPES[toolName];
 
     // Deny-by-default: reject unregistered tools before touching auth context
-    if (requiredScopes === undefined) {
+    if (baseRequired === undefined) {
       logToolInvocation(toolName, params, "unknown", { success: false, durationMs: 0 });
       return {
         content: [{
@@ -29,19 +29,29 @@ export function withGuard<T extends Record<string, unknown>>(
       };
     }
 
+    const requiredScopes = getRequiredScopesForCall(toolName, params) ?? baseRequired;
     const isPublic = requiredScopes.length === 0;
 
-    // Extract output options before executing handler
+    // Binary/CSV download tools already enforce strict bounded stream caps (2-5 MB);
+    // give them a matching character ceiling so valid base64/CSV payloads are never sliced mid-encoding.
+    const action = typeof params.action === "string" ? params.action : "";
+    const isBoundedPayloadTool =
+      toolName === "elnora_files_download" ||
+      (toolName === "elnora_orgs_export" && action === "download") ||
+      (toolName === "elnora_credits_usage" && action.endsWith("Csv"));
+
+    // Token-efficient by default: compact=true unless caller explicitly sets compact=false
     const outputOptions = {
-      compact: params.compact === true,
+      compact: params.compact !== false,
       fields: typeof params.fields === "string" ? params.fields : undefined,
+      ...(isBoundedPayloadTool ? { maxChars: 8 * 1024 * 1024 } : {}),
     };
 
     const ctx = getContext();
     const start = Date.now();
 
-    // Scope enforcement
-    const missing = isPublic ? [] : checkToolScopes(toolName, ctx.scopes);
+    // Scope enforcement (supports per-action scopes and conditional ELN-6471 scopes)
+    const missing = isPublic ? [] : checkToolScopes(toolName, ctx.scopes, params);
     if (missing.length > 0) {
       logToolInvocation(toolName, params, ctx.clientId, { success: false, durationMs: Date.now() - start });
       return {
@@ -78,15 +88,14 @@ export function withGuard<T extends Record<string, unknown>>(
 }
 
 /**
- * Apply compact/fields post-processing to a successful tool result.
+ * Apply compact/fields post-processing and JSON-valid smart truncation to a successful tool result.
  * Error responses are never modified (they're human-readable strings).
  */
 function applyOutputOptions(
   result: { content: { type: "text"; text: string }[]; isError?: boolean },
-  options: { compact: boolean; fields?: string },
+  options: { compact: boolean; fields?: string; maxChars?: number },
 ): { content: { type: "text"; text: string }[]; isError?: boolean } {
-  // Don't post-process errors or if no options are active
-  if (result.isError || (!options.compact && !options.fields)) {
+  if (result.isError) {
     return result;
   }
 

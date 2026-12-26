@@ -1,4 +1,4 @@
-import { AuthorizationSession, TokenRecord } from "../types.js";
+import { AuthorizationSession, CachedApiKeyValidationResult, ApiKeyValidationResult, TokenRecord } from "../types.js";
 
 /**
  * Async storage interface for OAuth token state.
@@ -18,6 +18,8 @@ export interface TokenStore {
   // --- Token records (long-lived, 30 day TTL) ---
   getTokenRecord(accessToken: string): Promise<TokenRecord | undefined>;
   setTokenRecord(accessToken: string, record: TokenRecord, ttlSeconds: number): Promise<void>;
+  /** Atomically replace an existing token record only if it has not been deleted/revoked (Redis SET XX). */
+  updateTokenRecordIfExists(accessToken: string, record: TokenRecord, ttlSeconds: number): Promise<boolean>;
   deleteTokenRecord(accessToken: string): Promise<void>;
 
   // --- Refresh token index (refreshToken → accessToken mapping) ---
@@ -30,12 +32,12 @@ export interface TokenStore {
   setValidationCache(accessToken: string, epochSeconds: number, ttlSeconds: number): Promise<void>;
   deleteValidationCache(accessToken: string): Promise<void>;
 
-  // --- API-key validation cache (keyHash → { userId } or null for explicitly invalid keys) ---
+  // --- API-key validation cache (keyHash → validated identity/scopes, or null for explicitly invalid keys) ---
   // Separate from the OAuth validation cache above: OAuth caches "last
   // validated at", this caches the full result so the caller can skip
-  // the validation round-trip entirely.
-  getApiKeyValidation(keyHash: string): Promise<{ userId: string } | null | undefined>;
-  setApiKeyValidation(keyHash: string, data: { userId: string } | null, ttlSeconds: number): Promise<void>;
+  // the validation round-trip entirely. Reads may encounter pre-scope cache entries.
+  getApiKeyValidation(keyHash: string): Promise<CachedApiKeyValidationResult | null | undefined>;
+  setApiKeyValidation(keyHash: string, data: ApiKeyValidationResult | null, ttlSeconds: number): Promise<void>;
   deleteApiKeyValidation(keyHash: string): Promise<void>;
 
   // --- Lifecycle ---

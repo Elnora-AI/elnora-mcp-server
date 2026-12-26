@@ -19,11 +19,11 @@ import {
   ACCESS_TOKEN_TTL_SECONDS,
   REFRESH_TOKEN_TTL_SECONDS,
   PLATFORM_TOKEN_EXPIRY_MARGIN_SECONDS,
-  AUTH_CODE_TTL_SECONDS,
   CONSENT_SESSION_TTL_SECONDS,
   REQUEST_TIMEOUT_MS,
   SUPPORTED_SCOPES,
   HOSTED_CLIENT_ALLOWED_SCOPES,
+  normalizeScopes,
 } from "../constants.js";
 
 /**
@@ -184,12 +184,52 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       throw new Error("PKCE code_challenge is required");
     }
 
-    // Validate requested scopes against supported scopes — reject unsupported scopes early
+    // Validate requested scopes against supported scopes, accepting documented legacy aliases and
+    // normalizing them to the canonical platform scopes actually granted downstream.
+    // When a client omits `scope`, explicitly default to the 6 core work scopes (intersected with
+    // the client's DCR-registered scope ceiling when present) so the consent screen always shows
+    // the exact granted scopes and Platform never receives an empty `scope=` parameter.
+    const CORE_DEFAULT_SCOPES: readonly (typeof SUPPORTED_SCOPES)[number][] = [
+      "tasks:read",
+      "tasks:write",
+      "messages:read",
+      "messages:write",
+      "files:read",
+      "files:write",
+    ];
     const requestedScopes = params.scopes || [];
     const supportedSet = new Set<string>(SUPPORTED_SCOPES);
-    const unsupported = requestedScopes.filter((s) => !supportedSet.has(s));
+    const unsupported = requestedScopes.filter((scope) => !supportedSet.has(scope) && normalizeScopes([scope]).length === 0);
     if (unsupported.length > 0) {
       throw new Error(`Unsupported scopes requested: ${unsupported.join(", ")}`);
+    }
+    let canonicalRequestedScopes = normalizeScopes(requestedScopes);
+    const registeredScopes = client.scope?.trim()
+      ? new Set(normalizeScopes(client.scope.split(/\s+/).filter(Boolean)))
+      : null;
+
+    if (canonicalRequestedScopes.length === 0) {
+      if (requestedScopes.length > 0) {
+        logAuthEvent("authorize_scope_rejected", client.client_id, { reason: "empty_scope" });
+        throw new InvalidScopeError("At least one supported scope must be requested");
+      }
+      canonicalRequestedScopes = registeredScopes
+        ? CORE_DEFAULT_SCOPES.filter((s) => registeredScopes.has(s))
+        : [...CORE_DEFAULT_SCOPES];
+      if (canonicalRequestedScopes.length === 0) {
+        logAuthEvent("authorize_scope_rejected", client.client_id, { reason: "no_default_scopes_registered" });
+        throw new InvalidScopeError("Requested scope is not registered for this client");
+      }
+    }
+
+    // A non-empty DCR scope string is the client's registered ceiling (RFC 7591). Reject, rather
+    // than silently downscope, any authorization request outside it so client intent is explicit.
+    if (registeredScopes) {
+      const unregistered = canonicalRequestedScopes.filter((scope) => !registeredScopes.has(scope));
+      if (unregistered.length > 0) {
+        logAuthEvent("authorize_scope_rejected", client.client_id);
+        throw new InvalidScopeError("Requested scope is not registered for this client");
+      }
     }
 
     // Generate a random state token for the platform callback (CSRF protection)
@@ -200,8 +240,10 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     const browserBinding = newBindingValue();
 
     const loopback = isLoopbackRedirectUri(params.redirectUri);
+    let grantedScopes = canonicalRequestedScopes;
 
-    // --- Non-loopback (hosted) clients: feature-flagged, scope-capped, and consent-gated ---
+    // Non-loopback (hosted) clients stay feature-flagged and scope-capped. Every client, loopback
+    // included, then goes through the same server-rendered consent gate before platform login.
     if (!loopback) {
       if (!this.config.allowHostedClients) {
         logAuthEvent("redirect_uri_rejected_non_loopback", client.client_id, { redirectUri: sanitizeForLog(params.redirectUri) });
@@ -210,71 +252,52 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
 
       // A hosted client may only receive read-only scopes today. Downscope to the allowed subset
       // (standard OAuth: an authorization server MAY grant fewer scopes than requested).
-      const grantedScopes = requestedScopes.filter((s) => HOSTED_CLIENT_ALLOWED_SCOPES.has(s));
+      grantedScopes = canonicalRequestedScopes.filter((s) => HOSTED_CLIENT_ALLOWED_SCOPES.has(s));
       if (grantedScopes.length === 0) {
         logAuthEvent("hosted_scopes_rejected", client.client_id);
         throw new Error("None of the requested scopes are available to hosted clients");
       }
-
-      // Session starts unconsented — the callback refuses to deliver a code until Allow flips this.
-      await this.store.setSession(authCode, {
-        clientId: client.client_id,
-        codeChallenge: params.codeChallenge,
-        redirectUri: params.redirectUri,
-        scopes: grantedScopes,
-        state: params.state,
-        resource: params.resource?.toString(),
-        platformState,
-        browserBinding,
-        consented: false,
-        createdAt: Date.now(),
-      }, CONSENT_SESSION_TTL_SECONDS);
-
-      // Build the (pure) HTML string first: a failure here is caught by the SDK and turned into a
-      // clean error redirect before any header is written. Only then mutate the response — set the
-      // binding cookie + CSP and send the body as the final statements (no further await/throw).
-      const html = renderConsentPage({
-        clientName: client.client_name,
-        redirectUri: params.redirectUri,
-        scopes: grantedScopes,
-        mcpCode: authCode,
-      });
-      res.cookie(authzBindingCookieName(this.config.publicUrl), browserBinding, bindingCookieOptions(this.config.publicUrl));
-      res.setHeader("Content-Security-Policy", CONSENT_CSP);
-      logAuthEvent("consent_screen_shown", client.client_id, { redirectHost: redirectHostForLog(params.redirectUri) });
-      res.type("html").send(html);
-      return;
     }
 
-    // --- Loopback clients (CLI / local IDE): unchanged — no consent screen, straight to login ---
+    // Session starts unconsented for every dynamically registered client — the callback refuses to
+    // deliver a code until Allow flips this. The consent screen names the client, redirect target,
+    // and exact scopes being granted, including for loopback CLI/IDE clients.
     await this.store.setSession(authCode, {
       clientId: client.client_id,
       codeChallenge: params.codeChallenge,
       redirectUri: params.redirectUri,
-      scopes: requestedScopes,
+      scopes: grantedScopes,
       state: params.state,
       resource: params.resource?.toString(),
       platformState,
       browserBinding,
-      consented: true,
+      consented: false,
       createdAt: Date.now(),
-    }, AUTH_CODE_TTL_SECONDS);
+    }, CONSENT_SESSION_TTL_SECONDS);
 
-    // Bind the request to this user agent — the callback requires this cookie to match (RFC 9700).
-    // Set before redirect so the Set-Cookie is carried on the 302.
+    // Build the (pure) HTML string first: a failure here is caught by the SDK and turned into a
+    // clean error redirect before any header is written. Only then mutate the response — set the
+    // binding cookie + CSP and send the body as the final statements (no further await/throw).
+    const html = renderConsentPage({
+      clientName: client.client_name,
+      redirectUri: params.redirectUri,
+      scopes: grantedScopes,
+      mcpCode: authCode,
+    });
     res.cookie(authzBindingCookieName(this.config.publicUrl), browserBinding, bindingCookieOptions(this.config.publicUrl));
-
-    logAuthEvent("authorize_redirect", client.client_id);
-    res.redirect(this.buildPlatformLoginUrl(authCode, platformState));
+    res.setHeader("Content-Security-Policy", CONSENT_CSP);
+    logAuthEvent("consent_screen_shown", client.client_id, { redirectHost: redirectHostForLog(params.redirectUri) });
+    res.type("html").send(html);
   }
 
   /** Build the Elnora platform login URL that carries the MCP code forward (shared by both paths). */
-  private buildPlatformLoginUrl(authCode: string, platformState: string): string {
+  private buildPlatformLoginUrl(authCode: string, platformState: string, grantedScopes: string[]): string {
     const loginUrl = new URL(this.config.loginUrl);
     loginUrl.searchParams.set("mcp_code", authCode);
     loginUrl.searchParams.set("redirect_uri", `${this.config.publicUrl}/oauth/callback`);
     loginUrl.searchParams.set("client_id", this.config.platformClientId);
     loginUrl.searchParams.set("state", platformState);
+    loginUrl.searchParams.set("scope", grantedScopes.join(" "));
     return loginUrl.toString();
   }
 
@@ -309,7 +332,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     }
     await this.store.updateSession(mcpCode, { consented: true });
     logAuthEvent("consent_granted", session.clientId, { redirectHost: redirectHostForLog(session.redirectUri) });
-    return this.buildPlatformLoginUrl(mcpCode, session.platformState);
+    return this.buildPlatformLoginUrl(mcpCode, session.platformState, session.scopes);
   }
 
   /**
@@ -383,9 +406,10 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     let platformToken: string;
     let platformRefreshToken: string | undefined;
     let platformExpiresIn: number | undefined;
+    let platformGrantedScope: string | undefined;
     const requestedAt = Date.now();
     try {
-      const response = await axios.post<{ access_token: string; refresh_token?: string; expires_in?: number }>(
+      const response = await axios.post<{ access_token: string; refresh_token?: string; expires_in?: number; scope?: string }>(
         this.config.tokenExchangeUrl,
         {
           grant_type: "authorization_code",
@@ -398,6 +422,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       platformToken = response.data.access_token;
       platformRefreshToken = response.data.refresh_token;
       platformExpiresIn = response.data.expires_in;
+      platformGrantedScope = typeof response.data.scope === "string" ? response.data.scope.trim() : undefined;
     } catch (error) {
       const failure = classifyPlatformTokenFailure(error);
       logAuthEvent("platform_token_exchange_failed", client.client_id, { outcome: failure.kind, ...failure.details });
@@ -412,10 +437,21 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     // Auth code is single-use per RFC 6749 — delete after exchange succeeds
     await this.store.deleteSession(authorizationCode);
 
+    // Intersect consented session scopes with the scopes Platform actually granted (defense-in-depth
+    // across rolling deploys: never widen beyond session.scopes, and narrow if Platform granted fewer).
+    let effectiveScopes = session.scopes;
+    if (platformGrantedScope) {
+      const platformSet = new Set<string>(normalizeScopes(platformGrantedScope.split(/\s+/)));
+      effectiveScopes = session.scopes.filter((s) => platformSet.has(s));
+      if (effectiveScopes.length === 0) {
+        throw new InvalidScopeError("Platform granted none of the consented scopes");
+      }
+    }
+
     // Issue MCP tokens (separate from platform token — CoSAI MCP-T1)
     return this.issueTokens(
       client.client_id,
-      session.scopes,
+      effectiveScopes,
       platformToken,
       resource?.toString(),
       platformRefreshToken,
@@ -486,13 +522,31 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       throw new InvalidGrantError("Refresh token is no longer valid");
     }
 
-    // The platform has consumed the old platform refresh token, so store the renewed pair on the current
-    // grant before anything else: if issuing below fails, a retry then presents the new one.
-    await this.store.setTokenRecord(
+    // Revocation may have won the race while the platform refresh was in flight. The grant must
+    // still be indexed and recorded before we persist anything or mint replacement tokens.
+    if (!(await this.grantStillCurrent(accessTokenKey, refreshToken))) {
+      logAuthEvent("refresh_token_rejected", client.client_id, { reason: "revoked_during_platform_refresh" });
+      throw new InvalidGrantError("Refresh token is no longer valid");
+    }
+
+    // The platform has consumed the old platform refresh token, so atomically update the current
+    // grant ONLY if it still exists (SET XX) — never resurrect a grant revoked during refresh (ELN-6487).
+    const updated = await this.store.updateTokenRecordIfExists(
       accessTokenKey,
       { ...record, platformToken: renewal.accessToken, platformRefreshToken: renewal.refreshToken },
       REFRESH_TOKEN_TTL_SECONDS,
     );
+
+    // Check once more immediately before minting: revocation deletes the refresh index first, so a
+    // concurrent revokeToken() makes this exchange fail closed and purges any lingering token record.
+    if (!updated || !(await this.grantStillCurrent(accessTokenKey, refreshToken))) {
+      await Promise.allSettled([
+        this.store.deleteTokenRecord(accessTokenKey),
+        this.store.deleteValidationCache(accessTokenKey),
+      ]);
+      logAuthEvent("refresh_token_rejected", client.client_id, { reason: "revoked_during_platform_refresh" });
+      throw new InvalidGrantError("Refresh token is no longer valid");
+    }
 
     const tokens = await this.issueTokens(
       client.client_id,
@@ -608,9 +662,11 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     if (accessTokenKey) {
       const rec = await this.store.getTokenRecord(accessTokenKey);
       if (rec && rec.clientId === client.client_id) {
+        // Remove reuse capability first: any in-flight refresh observes the missing index before it
+        // mints replacement tokens, then the record itself is deleted as the revoked-grant marker.
+        await this.store.deleteRefreshIndex(token);
         await this.store.deleteTokenRecord(accessTokenKey);
         await this.store.deleteValidationCache(accessTokenKey);
-        await this.store.deleteRefreshIndex(token);
         logAuthEvent("refresh_token_revoked", client.client_id);
       }
     }
@@ -665,22 +721,45 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       throw new Error("Platform authorization code is empty");
     }
 
-    // Validate redirect_uri against registered client before redirecting (prevents open redirect)
+    // Validate redirect_uri against registered client before redirecting (prevents open redirect).
+    // Supports RFC 8252 §7.3 ephemeral ports for loopback redirect URIs (matching the MCP SDK).
     const clientRecord = await this._clientsStore.getClient(session.clientId);
-    if (!clientRecord?.redirect_uris?.includes(session.redirectUri)) {
+    const matchesRegisteredRedirect = (registered: string, actual: string): boolean => {
+      if (registered === actual) return true;
+      try {
+        const regUrl = new URL(registered);
+        const actUrl = new URL(actual);
+        if (
+          isLoopbackRedirectUri(registered) &&
+          isLoopbackRedirectUri(actual) &&
+          regUrl.protocol === actUrl.protocol &&
+          regUrl.hostname === actUrl.hostname &&
+          regUrl.pathname === actUrl.pathname &&
+          regUrl.search === actUrl.search
+        ) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
+      return false;
+    };
+    if (!clientRecord?.redirect_uris?.some((u) => matchesRegisteredRedirect(u, session.redirectUri))) {
       logAuthEvent("redirect_uri_not_registered", session.clientId, { redirectUri: session.redirectUri });
       throw new Error("Redirect URI not registered for client");
     }
 
-    // Deliver to a non-loopback redirect only when hosted clients are enabled AND the user approved
-    // this client on the consent screen. Loopback redirects are always permitted (no consent screen,
-    // consented set true at /authorize). This also fails closed for any non-loopback session created
-    // during an "allow hosted" window whose callback lands after the flag has been turned off.
-    if (!isLoopbackRedirectUri(session.redirectUri)) {
-      if (!this.config.allowHostedClients || session.consented !== true) {
-        logAuthEvent("redirect_uri_rejected_non_loopback", session.clientId, { redirectUri: sanitizeForLog(session.redirectUri) });
-        throw new Error("Redirect URI not permitted");
-      }
+    // Every client — loopback and hosted alike — must have passed the consent screen. Hosted
+    // clients additionally remain behind their deployment flag, which also fails closed for any
+    // non-loopback session created during an "allow hosted" window whose callback lands after the
+    // flag has been turned off.
+    if (session.consented !== true) {
+      logAuthEvent("platform_callback_not_consented", session.clientId);
+      throw new Error("Authorization was not consented");
+    }
+    if (!isLoopbackRedirectUri(session.redirectUri) && !this.config.allowHostedClients) {
+      logAuthEvent("redirect_uri_rejected_non_loopback", session.clientId, { redirectUri: sanitizeForLog(session.redirectUri) });
+      throw new Error("Redirect URI not permitted");
     }
 
     // All validations passed — bind the platform code to the session (single mutation, performed last).
@@ -718,12 +797,29 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
         throw new ServerError("Platform token refresh unavailable, please retry");
       }
       if (renewal.kind === "renewed") {
+        // ELN-6487: Ensure revocation did not win the race while platform refresh was in flight.
+        if (record.refreshToken && !(await this.grantStillCurrent(token, record.refreshToken))) {
+          await Promise.allSettled([
+            this.store.deleteTokenRecord(token),
+            this.store.deleteValidationCache(token),
+          ]);
+          logAuthEvent("platform_token_refresh_discarded_revoked", record.clientId);
+          throw new InvalidTokenError("Access token has been revoked");
+        }
         const updatedRecord: TokenRecord = {
           ...record,
           platformToken: renewal.accessToken,
           platformRefreshToken: renewal.refreshToken,
         };
-        await this.store.setTokenRecord(token, updatedRecord, REFRESH_TOKEN_TTL_SECONDS);
+        const persisted = await this.store.updateTokenRecordIfExists(token, updatedRecord, REFRESH_TOKEN_TTL_SECONDS);
+        if (!persisted || (record.refreshToken && !(await this.grantStillCurrent(token, record.refreshToken)))) {
+          await Promise.allSettled([
+            this.store.deleteTokenRecord(token),
+            this.store.deleteValidationCache(token),
+          ]);
+          logAuthEvent("platform_token_refresh_discarded_revoked", record.clientId);
+          throw new InvalidTokenError("Access token has been revoked");
+        }
         await this.store.setValidationCache(token, Math.floor(Date.now() / 1000), VALIDATION_CACHE_TTL_SECONDS);
         logAuthEvent("platform_token_refreshed", record.clientId);
         return {
@@ -813,6 +909,15 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     await this.store.deleteRefreshIndex(refreshToken);
     await this.store.deleteTokenRecord(accessToken);
     await this.store.deleteValidationCache(accessToken);
+  }
+
+  /** Whether the exact grant being refreshed is still live in the shared store. */
+  private async grantStillCurrent(accessToken: string, refreshToken: string): Promise<boolean> {
+    const [indexedAccessToken, record] = await Promise.all([
+      this.store.getRefreshIndex(refreshToken),
+      this.store.getTokenRecord(accessToken),
+    ]);
+    return indexedAccessToken === accessToken && record?.refreshToken === refreshToken;
   }
 
   private async issueTokens(

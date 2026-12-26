@@ -86,6 +86,34 @@ describe("logToolInvocation", () => {
 
     spy.mockRestore();
   });
+
+  it("redacts connector headers, url, search alias q, logo base64 data, and routine instructions", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    logToolInvocation("elnora_connections", {
+      action: "create",
+      url: "https://mcp.vendor.example/sse?api_key=leak-me-123",
+      q: "alice@pharma.example",
+      headers: { Authorization: "Bearer super-secret-third-party-token" },
+      data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+      instructions: "Run private pharma protocol",
+      items: [{ a: 1 }, { a: 2 }],
+    }, "test-client", { success: true, durationMs: 2 });
+
+    const logged = JSON.parse(spy.mock.calls[0][0] as string);
+    expect(logged.params.url).toBe("[REDACTED]");
+    expect(logged.params.q).toBe("[20 chars]");
+    expect(logged.params.headers).toBe("[REDACTED]");
+    expect(logged.params.data).toBe("[32 chars]");
+    expect(logged.params.instructions).toBe("[27 chars]");
+    expect(logged.params.items).toBe("[2 items]");
+    expect(spy.mock.calls[0][0]).not.toContain("leak-me-123");
+    expect(spy.mock.calls[0][0]).not.toContain("alice@pharma.example");
+    expect(spy.mock.calls[0][0]).not.toContain("super-secret-third-party-token");
+    expect(spy.mock.calls[0][0]).not.toContain("iVBORw0KGgo");
+
+    spy.mockRestore();
+  });
 });
 
 describe("logAuthEvent", () => {

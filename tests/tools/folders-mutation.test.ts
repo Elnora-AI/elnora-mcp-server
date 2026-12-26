@@ -38,13 +38,6 @@ describe("elnora_folders_create", () => {
     await invoke("elnora_folders_create", { name: "Sub", parentId: PARENT_ID });
     expect(client.post).toHaveBeenCalledWith(`/folders`, { name: "Sub", parentFolderId: PARENT_ID });
   });
-
-  it("no-ops the legacy project path (projects removed; no backend call)", async () => {
-    const { client, invoke } = makeServerWithSpyClient();
-    const result = await invoke("elnora_folders_create", { name: "Leg", project: PROJECT_ID });
-    expect(client.post).not.toHaveBeenCalled();
-    expect(JSON.stringify(result)).toContain("deprecated");
-  });
 });
 
 describe("elnora_folders_rename", () => {

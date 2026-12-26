@@ -1,6 +1,58 @@
 import axios, { AxiosInstance, AxiosError, InternalAxiosRequestConfig } from "axios";
+import type { Readable } from "node:stream";
 import { ElnoraConfig } from "../types.js";
 import { REQUEST_TIMEOUT_MS, LONG_REQUEST_TIMEOUT_MS } from "../constants.js";
+
+/** Default maximum bytes buffered into memory by MCP download helpers (OOM DoS guard). */
+const DEFAULT_MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024;
+
+export interface BoundedBytesResult {
+  data: Buffer;
+  contentType: string;
+  headers: Record<string, string>;
+  exceededLimit: boolean;
+  sizeBytes: number;
+}
+
+async function readStreamBounded(
+  stream: Readable,
+  headers: Record<string, string>,
+  maxBytes: number,
+): Promise<{ data: Buffer; exceededLimit: boolean; sizeBytes: number }> {
+  const declaredLen = Number.parseInt(headers["content-length"] ?? "", 10);
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    stream.on("error", () => {});
+    stream.destroy();
+    return { data: Buffer.alloc(0), exceededLimit: true, sizeBytes: declaredLen };
+  }
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let received = 0;
+    let settled = false;
+    stream.on("data", (chunk: Buffer | Uint8Array | string) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      received += buf.byteLength;
+      if (received > maxBytes) {
+        settled = true;
+        stream.destroy();
+        resolve({ data: Buffer.alloc(0), exceededLimit: true, sizeBytes: received });
+        return;
+      }
+      chunks.push(buf);
+    });
+    stream.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve({ data: Buffer.concat(chunks, received), exceededLimit: false, sizeBytes: received });
+    });
+    stream.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
 
 /** Minimum milliseconds between requests (prevents accidental DoS). */
 const THROTTLE_MS = 100;
@@ -155,38 +207,235 @@ export class ElnoraApiClient {
     });
   }
 
-  async post<T = unknown>(path: string, body?: unknown, options?: { timeout?: number }): Promise<T> {
+  async post<T = unknown>(
+    path: string,
+    body?: unknown,
+    options?: { timeout?: number; params?: Record<string, string | number | boolean | undefined> },
+  ): Promise<T> {
     this.validatePath(path);
+    const cleaned: Record<string, string | number | boolean> = {};
+    if (options?.params) {
+      for (const [k, v] of Object.entries(options.params)) {
+        if (v !== undefined) cleaned[k] = v;
+      }
+    }
     return this.withRetry(async () => {
       const response = await this.client.post<T>(path, body, {
-        ...options ? { timeout: options.timeout } : {},
+        ...(options?.timeout ? { timeout: options.timeout } : {}),
+        ...(Object.keys(cleaned).length > 0 ? { params: cleaned } : {}),
         headers: this.orgHeaders,
       });
       return response.data;
     });
   }
 
-  async put<T = unknown>(path: string, body?: unknown): Promise<T> {
+  async put<T = unknown>(
+    path: string,
+    body?: unknown,
+    options?: { params?: Record<string, string | number | boolean | undefined> },
+  ): Promise<T> {
     this.validatePath(path);
+    const cleaned: Record<string, string | number | boolean> = {};
+    if (options?.params) {
+      for (const [k, v] of Object.entries(options.params)) {
+        if (v !== undefined) cleaned[k] = v;
+      }
+    }
     return this.withRetry(async () => {
-      const response = await this.client.put<T>(path, body, { headers: this.orgHeaders });
+      const response = await this.client.put<T>(path, body, {
+        ...(Object.keys(cleaned).length > 0 ? { params: cleaned } : {}),
+        headers: this.orgHeaders,
+      });
       return response.data;
     });
   }
 
-  async patch<T = unknown>(path: string, body?: unknown): Promise<T> {
+  async patch<T = unknown>(
+    path: string,
+    body?: unknown,
+    options?: { params?: Record<string, string | number | boolean | undefined> },
+  ): Promise<T> {
     this.validatePath(path);
+    const cleaned: Record<string, string | number | boolean> = {};
+    if (options?.params) {
+      for (const [k, v] of Object.entries(options.params)) {
+        if (v !== undefined) cleaned[k] = v;
+      }
+    }
     return this.withRetry(async () => {
-      const response = await this.client.patch<T>(path, body, { headers: this.orgHeaders });
+      const response = await this.client.patch<T>(path, body, {
+        ...(Object.keys(cleaned).length > 0 ? { params: cleaned } : {}),
+        headers: this.orgHeaders,
+      });
       return response.data;
     });
   }
 
-  async del<T = unknown>(path: string): Promise<T> {
+  async del<T = unknown>(
+    path: string,
+    options?: { params?: Record<string, string | number | boolean | undefined> },
+  ): Promise<T> {
     this.validatePath(path);
+    const cleaned: Record<string, string | number | boolean> = {};
+    if (options?.params) {
+      for (const [k, v] of Object.entries(options.params)) {
+        if (v !== undefined) cleaned[k] = v;
+      }
+    }
     return this.withRetry(async () => {
-      const response = await this.client.delete<T>(path, { headers: this.orgHeaders });
+      const response = await this.client.delete<T>(path, {
+        ...(Object.keys(cleaned).length > 0 ? { params: cleaned } : {}),
+        headers: this.orgHeaders,
+      });
       return response.data;
+    });
+  }
+
+  /**
+   * Binary-safe bounded GET returning raw bytes + headers without buffering unbounded bodies into RAM.
+   * Aborts early with `exceededLimit: true` when Content-Length or streamed bytes exceed `maxBytes`.
+   */
+  async getBytes(
+    path: string,
+    params?: Record<string, string | number | boolean | undefined>,
+    maxBytes = DEFAULT_MAX_DOWNLOAD_BYTES,
+  ): Promise<BoundedBytesResult> {
+    this.validatePath(path);
+    const cleaned: Record<string, string | number | boolean> = {};
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined) cleaned[k] = v;
+      }
+    }
+    return this.withRetry(async () => {
+      const response = await this.client.get<Readable>(path, {
+        params: cleaned,
+        headers: { ...this.orgHeaders, Accept: "*/*" },
+        responseType: "stream",
+        timeout: LONG_REQUEST_TIMEOUT_MS,
+      });
+      const contentType = String(response.headers["content-type"] ?? "application/octet-stream");
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(response.headers)) {
+        if (typeof v === "string") headers[k.toLowerCase()] = v;
+      }
+      const { data, exceededLimit, sizeBytes } = await readStreamBounded(response.data, headers, maxBytes);
+      return { data, contentType, headers, exceededLimit, sizeBytes };
+    });
+  }
+
+  private validateTrustedStorageUrl(storageUrl: string): void {
+    const parsed = new URL(storageUrl);
+    if (parsed.username || parsed.password) {
+      throw new Error("Storage URL must not contain userinfo.");
+    }
+    const env = process.env.NODE_ENV;
+    const isDevLocal = DEV_HOSTNAMES.has(parsed.hostname) && env !== "production";
+    const isAllowedStorage =
+      parsed.protocol === "https:" &&
+      (parsed.hostname.endsWith(".amazonaws.com") ||
+        parsed.hostname === "storage.googleapis.com" ||
+        parsed.hostname.endsWith(".storage.googleapis.com") ||
+        parsed.hostname.endsWith(".blob.core.windows.net"));
+    if (!isAllowedStorage && !isDevLocal) {
+      throw new Error(`Blocked transfer to untrusted storage host: ${parsed.hostname}`);
+    }
+  }
+
+  /**
+   * Binary-safe bounded GET for endpoints that return a 302 redirect to a presigned storage URL
+   * (e.g. GET /organizations/{orgId}/exports/{jobId}/download). Never forwards platform credentials
+   * to the storage host, enforces the trusted storage allowlist, and aborts streams > `maxBytes`.
+   */
+  async getBytesFollowingTrustedStorageRedirect(
+    path: string,
+    params?: Record<string, string | number | boolean | undefined>,
+    maxBytes = DEFAULT_MAX_DOWNLOAD_BYTES,
+  ): Promise<BoundedBytesResult> {
+    this.validatePath(path);
+    const cleaned: Record<string, string | number | boolean> = {};
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined) cleaned[k] = v;
+      }
+    }
+    return this.withRetry(async () => {
+      const response = await this.client.get<Readable>(path, {
+        params: cleaned,
+        headers: { ...this.orgHeaders, Accept: "*/*" },
+        responseType: "stream",
+        timeout: LONG_REQUEST_TIMEOUT_MS,
+        maxRedirects: 0,
+        validateStatus: (status) => (status >= 200 && status < 300) || status === 302 || status === 303 || status === 307,
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        response.data.on("error", () => {});
+        response.data.destroy();
+        const location = typeof response.headers["location"] === "string" ? response.headers["location"] : "";
+        if (!location) {
+          throw new Error("Export redirect response was missing a Location header.");
+        }
+        const resolved = new URL(location, this.originUrl).toString();
+        this.validateTrustedStorageUrl(resolved);
+        const storageRes = await axios.get<Readable>(resolved, {
+          responseType: "stream",
+          timeout: LONG_REQUEST_TIMEOUT_MS,
+          maxRedirects: 0,
+          headers: { Accept: "*/*" },
+        });
+        const contentType = String(storageRes.headers["content-type"] ?? "application/octet-stream");
+        const headers: Record<string, string> = {};
+        for (const [k, v] of Object.entries(storageRes.headers)) {
+          if (typeof v === "string") headers[k.toLowerCase()] = v;
+        }
+        const { data, exceededLimit, sizeBytes } = await readStreamBounded(storageRes.data, headers, maxBytes);
+        return { data, contentType, headers, exceededLimit, sizeBytes };
+      }
+
+      const contentType = String(response.headers["content-type"] ?? "application/octet-stream");
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(response.headers)) {
+        if (typeof v === "string") headers[k.toLowerCase()] = v;
+      }
+      const { data, exceededLimit, sizeBytes } = await readStreamBounded(response.data, headers, maxBytes);
+      return { data, contentType, headers, exceededLimit, sizeBytes };
+    });
+  }
+
+  /** Upload raw bytes to a validated presigned storage URL (never attaches platform API credentials). */
+  async putPresignedBytes(uploadUrl: string, bytes: Buffer, contentType: string): Promise<void> {
+    this.validateTrustedStorageUrl(uploadUrl);
+    const res = await axios.put(uploadUrl, bytes, {
+      headers: { "Content-Type": contentType },
+      timeout: LONG_REQUEST_TIMEOUT_MS,
+      maxRedirects: 0,
+      validateStatus: () => true,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(`Presigned upload failed with HTTP ${res.status}`);
+    }
+  }
+
+  /** GET returning both parsed data and response headers (e.g. X-Total-Count, X-Truncated). */
+  async getWithHeaders<T = unknown>(
+    path: string,
+    params?: Record<string, string | number | boolean | undefined>,
+  ): Promise<{ data: T; headers: Record<string, string> }> {
+    this.validatePath(path);
+    const cleaned: Record<string, string | number | boolean> = {};
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined) cleaned[k] = v;
+      }
+    }
+    return this.withRetry(async () => {
+      const response = await this.client.get<T>(path, { params: cleaned, headers: this.orgHeaders });
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(response.headers)) {
+        if (typeof v === "string") headers[k.toLowerCase()] = v;
+      }
+      return { data: response.data, headers };
     });
   }
 
@@ -201,7 +450,11 @@ export class ElnoraApiClient {
   // --- Convenience methods used by tool handlers ---
 
   async sendMessage(taskId: string, content: string, fileIds?: string[]): Promise<unknown> {
-    return this.post(`/tasks/${taskId}/messages`, { content, fileIds }, { timeout: LONG_REQUEST_TIMEOUT_MS });
+    const body: Record<string, unknown> = { content };
+    if (fileIds && fileIds.length > 0) {
+      body.referencedFileIds = fileIds;
+    }
+    return this.post(`/tasks/${taskId}/messages`, body, { timeout: LONG_REQUEST_TIMEOUT_MS });
   }
 
   async getFileContent(fileId: string): Promise<{ content: string; name: string; fileType: string }> {

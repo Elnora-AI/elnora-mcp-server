@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { escapeHtml, renderConsentPage, renderConsentErrorPage } from "../../src/auth/consent-page.js";
+import { SCOPE_DESCRIPTIONS } from "../../src/constants.js";
 
 describe("escapeHtml", () => {
   it("escapes the five HTML-significant characters", () => {
@@ -55,8 +56,8 @@ describe("renderConsentPage", () => {
 
   it("renders human-readable scope descriptions", () => {
     const html = renderConsentPage(base);
-    expect(html).toContain("View your tasks and their messages");
-    expect(html).toContain("View and download your files");
+    expect(html).toContain(SCOPE_DESCRIPTIONS["tasks:read"]);
+    expect(html).toContain(SCOPE_DESCRIPTIONS["files:read"]);
   });
 
   it("flags write scopes and shows a change-permission warning", () => {

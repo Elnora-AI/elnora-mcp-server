@@ -56,6 +56,19 @@ describe.skipIf(!REDIS_URL)("RedisClientsStore integration", () => {
       expect(registered.redirect_uris).toEqual(["http://localhost:3000/callback"]);
     });
 
+    it("omits the client secret for a public PKCE client using token_endpoint_auth_method none", async () => {
+      const registered = await store.registerClient({
+        redirect_uris: ["http://localhost:3000/callback"],
+        token_endpoint_auth_method: "none",
+      });
+
+      expect(registered.client_secret).toBeUndefined();
+      expect(registered.client_secret_expires_at).toBeUndefined();
+      const retrieved = await store.getClient(registered.client_id);
+      expect(retrieved).toEqual(registered);
+      expect(retrieved).not.toHaveProperty("client_secret");
+    });
+
     it("retrieves a registered client by ID", async () => {
       const registered = await store.registerClient({
         redirect_uris: ["http://localhost:3000/callback"],

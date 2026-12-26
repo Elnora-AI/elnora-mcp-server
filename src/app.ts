@@ -10,7 +10,7 @@ import { ElnoraApiClient } from "./services/elnora-api-client.js";
 import { ElnoraOAuthProvider } from "./auth/provider.js";
 import { createElnoraServer } from "./server.js";
 import { corsMiddleware } from "./middleware/cors.js";
-import { SUPPORTED_SCOPES, ALL_SCOPES } from "./constants.js";
+import { SUPPORTED_SCOPES } from "./constants.js";
 import { logAuthEvent } from "./middleware/tool-logging.js";
 import { TokenStore } from "./auth/token-store.js";
 import { resolveApiKeyFromHeaders } from "./auth/api-key-header.js";
@@ -185,33 +185,6 @@ export function createApp(
     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpServerUrl),
   });
 
-  // Rate limiter for /mcp — applied at app level so CodeQL sees it (CoSAI MCP-T10)
-  // Non-crypto hash for rate-limiter bucket keys. We only need consistent mapping,
-  // not cryptographic security — FNV-1a is fast and avoids CodeQL's password-hash rule.
-  function bucketHash(value: string): string {
-    let h = 0x811c9dc5;
-    for (let i = 0; i < value.length; i++) {
-      h ^= value.charCodeAt(i);
-      h = Math.imul(h, 0x01000193) >>> 0;
-    }
-    return h.toString(16).padStart(8, "0");
-  }
-  app.use("/mcp", rateLimit({
-    windowMs: 60_000,
-    limit: 150,
-    standardHeaders: "draft-7",
-    legacyHeaders: false,
-    keyGenerator: (req) => {
-      const authHeader = req.headers.authorization;
-      const apiKeyHeader = req.headers["x-api-key"];
-      if (authHeader) return `auth:${bucketHash(authHeader)}`;
-      if (apiKeyHeader) return `key:${bucketHash(String(apiKeyHeader))}`;
-      // Group IPv6 addresses by /56; never give unresolved addresses a fresh bucket per request.
-      return `ip:${ipKeyGenerator(req.ip || req.socket.remoteAddress || "unresolved")}`;
-    },
-    message: { error: "rate_limit_exceeded", error_description: "Too many requests. Please retry later." },
-  }));
-
   /**
    * Middleware 1: API key authentication (runs first).
    * Accepts an Elnora API key from either `X-API-Key` or an
@@ -245,13 +218,17 @@ export function createApp(
     // Use platform-assigned user ID as client identifier (no local hashing)
     const apiKeyClientId = `apikey:${result.userId}`;
 
-    // Set auth context compatible with OAuth flow — use SDK's typed req.auth
-    // API key users get all scopes — platform enforces permissions
+    // Set auth context compatible with OAuth flow — use SDK's typed req.auth.
+    // The API key's platform scopes are authoritative; an absent/malformed scope list
+    // has already been normalized to an empty list, so this fails closed.
     req.auth = {
       token,
       clientId: apiKeyClientId,
-      scopes: ALL_SCOPES,
-      extra: { isApiKeyAuth: true },
+      scopes: result.scopes,
+      extra: {
+        isApiKeyAuth: true,
+        ...(result.organizationId ? { organizationId: result.organizationId } : {}),
+      },
     } satisfies AuthInfo;
 
     logAuthEvent("api_key_authenticated", apiKeyClientId);
@@ -273,11 +250,36 @@ export function createApp(
     oauthMiddleware(req, res, next);
   }
 
-  // --- MCP Endpoint (protected by dual auth — rate limiting applied via app.use above) ---
-  app.post("/mcp", apiKeyAuthMiddleware, ensureAuthenticated, async (req: Request, res: Response) => {
+  // Post-auth per-principal limiter. This deliberately runs only after authentication:
+  // unauthenticated traffic is governed by the pre-auth per-IP limiter above, while valid
+  // credentials get a stable user/org bucket that cannot be reset by rotating tokens.
+  const mcpPostAuthLimiter = rateLimit({
+    windowMs: 60_000,
+    limit: 150,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    keyGenerator: (req) => {
+      const organizationId = req.auth?.extra?.organizationId;
+      if (typeof organizationId === "string" && organizationId) return `org:${organizationId}`;
+      return `client:${req.auth?.clientId ?? "unauthenticated"}`;
+    },
+    message: { error: "rate_limit_exceeded", error_description: "Too many requests. Please retry later." },
+  });
+
+  // --- MCP Endpoint (protected by dual auth and split pre/post-auth rate limits) ---
+  app.post("/mcp", apiKeyAuthMiddleware, ensureAuthenticated, mcpPostAuthLimiter, async (req: Request, res: Response) => {
     let server: ReturnType<typeof createElnoraServer> | undefined;
     let transport: StreamableHTTPServerTransport | undefined;
     try {
+      if (Array.isArray(req.body)) {
+        res.status(400).json({
+          jsonrpc: "2.0",
+          error: { code: -32600, message: "JSON-RPC batch requests are not supported" },
+          id: null,
+        });
+        return;
+      }
+
       const auth = req.auth;
 
       const isApiKeyAuth = auth?.extra?.isApiKeyAuth === true;
