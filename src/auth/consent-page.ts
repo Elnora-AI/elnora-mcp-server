@@ -119,13 +119,15 @@ export function renderConsentPage(params: ConsentPageParams): string {
   const host = escapeHtml(redirectHost(redirectUri));
   const uri = escapeHtml(sanitizeDisplay(redirectUri, 200));
   const name = clientName ? escapeHtml(sanitizeDisplay(clientName)) : "";
-  const hasSensitive = scopes.some((s) => SENSITIVE_SCOPES.has(s));
+  const isWrite = (scope: string) => scope.endsWith(":write");
 
   const scopeItems = scopes
     .map((scope) => {
       const desc = escapeHtml(SCOPE_DESCRIPTIONS[scope] ?? scope);
-      const writeTag = SENSITIVE_SCOPES.has(scope) ? `<span class="tag-write">Write access</span>` : "";
-      return `<li><span class="desc">${desc}${writeTag}</span><span class="scope">${escapeHtml(scope)}</span></li>`;
+      const tag = SENSITIVE_SCOPES.has(scope)
+        ? `<span class="tag-write">${isWrite(scope) ? "Write access" : "Sensitive"}</span>`
+        : "";
+      return `<li><span class="desc">${desc}${tag}</span><span class="scope">${escapeHtml(scope)}</span></li>`;
     })
     .join("");
 
@@ -133,8 +135,13 @@ export function renderConsentPage(params: ConsentPageParams): string {
     ? `<p class="app">Requested by <span class="name">${name}</span> <span class="unverified">(name reported by the application — not verified)</span></p>`
     : `<p class="app">Requested by an application that did not provide a verified name.</p>`;
 
-  const warnBlock = hasSensitive
-    ? `<div class="warn"><strong>This application is requesting permission to make changes to your account.</strong> Only continue if you recognise it and started this connection yourself.</div>`
+  const warning = scopes.some(isWrite)
+    ? "This application is requesting permission to make changes to your account."
+    : scopes.some((s) => SENSITIVE_SCOPES.has(s))
+      ? "This application is asking to read sensitive organization data."
+      : "";
+  const warnBlock = warning
+    ? `<div class="warn"><strong>${warning}</strong> Only continue if you recognise it and started this connection yourself.</div>`
     : "";
 
   return `<!DOCTYPE html>

@@ -6,7 +6,7 @@ import { describe, it, expect } from "vitest";
 /**
  * Guard against half-finished endpoint migrations.
  *
- * ELN-880/881 retired the platform's `project` concept. The `elnora_projects_*`
+ * The platform retired its `project` concept. The `elnora_projects_*`
  * tools and the folder paths were migrated to deprecated no-ops, but the legacy
  * `project` filters on `elnora_tasks_list` and `elnora_files_list` kept calling
  * `/projects/{id}/tasks` and `/projects/{id}/files` and returned NOT_FOUND to

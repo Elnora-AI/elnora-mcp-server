@@ -67,8 +67,15 @@ There are two ways to authenticate, both first-class:
   `https://mcp.elnora.ai/.well-known/oauth-authorization-server`. Best when a
   human is at an interactive client (a browser can open).
 - **API key** via an `X-API-Key` header. Best for a **headless** agent, a
-  server, or CI where no browser is available. The key is created in the Elnora
-  dashboard and starts with `elnora_live_`.
+  server, or CI where no browser is available, and for the seven scopes that a
+  default sign-in leaves out: organization export and settings, the audit log,
+  the lists of saved secrets and API keys, account changes, and connection
+  changes (see the README's Authentication section). The key is created in the
+  Elnora dashboard, has the scopes chosen there, and starts with
+  `elnora_live_`.
+
+Member, invitation, billing, and API-key changes are made in the Elnora web
+app, not through this server.
 
 Choose deliberately and tell the user which you picked and why:
 
@@ -84,8 +91,11 @@ tool call). If they choose the API key, do Step 2a first.
 Tell the user, verbatim:
 
 > Open https://platform.elnora.ai, go to **Settings → API Keys**, click
-> **Create new key**, copy the value, and paste it here. It starts with
-> `elnora_live_`.
+> **Create new key**, choose what the key may do, copy the value, and paste it
+> here. It starts with `elnora_live_`.
+
+The key's scopes decide which tools it lists. Generating a protocol needs write
+access to tasks and messages.
 
 (If you have a browser tool, offer to open that page for them per the
 browser-assist note above — but let them create and copy the key themselves.)
@@ -169,10 +179,10 @@ there.
 
 For **OAuth**, drop the `headers` block (or the `--header` flag) entirely and
 leave just the `url`. On the first tool call the client opens a browser; the
-user logs into Elnora and approves, and the client stores the token. If you are
-headless and no browser opens, that is the signal OAuth won't work in this
-environment — fall back to the API-key path (Step 2 → 2a → this step with the
-header).
+user approves the access and logs into Elnora, and the client stores the token.
+If you are headless and no browser opens, that is the signal OAuth won't work in
+this environment — fall back to the API-key path (Step 2 → 2a → this step with
+the header).
 
 If the user's config file is tracked by git and now contains a key, remind them
 to keep it out of version control (add it to `.gitignore`, or move to a
@@ -184,12 +194,15 @@ Have the client list the server's tools. In Claude Code, run the `/mcp` command
 (or reconnect); other clients surface an MCP tool list in their UI.
 
 Gates:
-- The list is **non-empty** and every tool name is prefixed `elnora_` in the
-  shape `elnora_{group}_{action}` — e.g. `elnora_health_check`,
-  `elnora_projects_list`, `elnora_files_upload`. The groups span protocols,
-  tasks, files, projects, organizations, folders, library, search, API keys,
-  audit, account, feedback, feature flags, and health (see the README's
-  capability table).
+- The list is **non-empty** and every tool name is prefixed `elnora_`. Most have
+  the shape `elnora_{group}_{action}` — e.g. `elnora_health_check`,
+  `elnora_tasks_list`, `elnora_files_upload`. Some groups are one tool with an
+  `action` parameter, e.g. `elnora_routines`. The README's capability table
+  lists the groups.
+- The scopes of the connection decide which tools it lists, for sign-ins and for
+  API keys. A shorter list is expected: a default sign-in has no audit-log,
+  saved-secret, API-key, or organization-export tools, for example (see the
+  README's Authentication section).
 - If the list is **empty** or the client reports **401 Unauthorized**, auth did
   not take. For API-key auth, re-check the header value and that the key starts
   with `elnora_live_`. For OAuth, re-run the login. Don't proceed to Step 5
@@ -207,11 +220,11 @@ a JSON health payload, not an error.
 
 Then confirm an authenticated read works:
 
-> Ask your client: **"List my Elnora projects."**
+> Ask your client, verbatim: **"Call the elnora_whoami tool."**
 
-The client should call `elnora_projects_list` and return your projects — or an
-**empty list** if you have none. An empty list is a *pass* (you may simply have
-no projects yet); distinguish it from an error.
+`elnora_whoami` is read-only and needs no scope. Gate: it returns the user's
+email, organization, role, and scopes, not an error. Check with the user that
+the account and the organization are the right ones.
 
 Failure modes:
 - **401 Unauthorized** — the token or key wasn't accepted. OAuth: re-run the
@@ -219,10 +232,10 @@ Failure modes:
   with a key you guessed or pieced together.
 - **403 Forbidden** — the key/account is valid but lacks access to that
   specific resource. Note it and continue; flag it in the Step 6 summary.
-- **408 / timeout** — only expected for heavy calls like protocol generation
-  (which can take up to ~120s). `elnora_health_check` and list calls should
-  return quickly; a timeout on those points at a network problem, not a slow
-  operation.
+- **408 / timeout** — `elnora_health_check` and `elnora_whoami` should return
+  quickly; a timeout on those points at a network problem, not a slow
+  operation. Protocol generation returns at once too: the client polls for the
+  result.
 
 ## Step 6 — Handoff summary
 
@@ -255,7 +268,7 @@ finish it before reporting done.
    shows `elnora`, or the client's equivalent).
 3. The client shows a **non-empty** set of `elnora_*` tools.
 4. A call to `elnora_health_check` returns a health payload (not an error), and
-   a call to `elnora_projects_list` returns projects or a clean empty list.
+   a call to `elnora_whoami` returns the user's account and organization.
 5. If API-key auth: the key is stored **only** in the client's own MCP config
    (user-scoped / outside any git repo), starts with `elnora_live_`, and is not
    written into any committed file.

@@ -142,10 +142,14 @@ describe("POST /oauth/consent", () => {
   });
 });
 
-describe("GET /authorize (loopback client) — unchanged", () => {
-  it("redirects straight to the platform login with no consent screen", async () => {
+describe("GET /authorize (loopback client)", () => {
+  it("renders the same consent screen rather than silently redirecting", async () => {
     const res = await fetch(authorizeUrl(loopbackClientId, LOOPBACK), { redirect: "manual" });
-    expect(res.status).toBe(302);
-    expect(res.headers.get("location")).toContain("https://platform.example.com/login");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/html");
+    expect(res.headers.get("location")).toBeNull();
+    const html = await res.text();
+    expect(html).toContain("localhost:9999");
+    expect(html).toContain('name="mcp_code"');
   });
 });

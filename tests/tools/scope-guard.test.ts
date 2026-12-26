@@ -32,6 +32,36 @@ describe("checkToolScopes", () => {
     expect(noneMissing).toEqual([]);
   });
 
+  it("requires both tasks:read and messages:read for elnora_tasks_agents", () => {
+    expect(checkToolScopes("elnora_tasks_agents", ["tasks:read"])).toEqual(["messages:read"]);
+    expect(checkToolScopes("elnora_tasks_agents", ["messages:read"])).toEqual(["tasks:read"]);
+    expect(checkToolScopes("elnora_tasks_agents", ["tasks:read", "messages:read"])).toEqual([]);
+  });
+
+  it("requires tasks:read and messages:read when elnora_tasks_stopAgents omits agentId", () => {
+    expect(checkToolScopes("elnora_tasks_stopAgents", ["tasks:write"], { agentId: "sub-1" })).toEqual([]);
+    expect(checkToolScopes("elnora_tasks_stopAgents", ["tasks:write"], {})).toEqual(["tasks:read", "messages:read"]);
+    expect(checkToolScopes("elnora_tasks_stopAgents", ["tasks:write", "tasks:read", "messages:read"], {})).toEqual([]);
+  });
+
+  it("requires both tasks:write and files:write for elnora_tasks_deleteAttachment", () => {
+    expect(checkToolScopes("elnora_tasks_deleteAttachment", ["tasks:write"])).toEqual(["files:write"]);
+    expect(checkToolScopes("elnora_tasks_deleteAttachment", ["files:write"])).toEqual(["tasks:write"]);
+    expect(checkToolScopes("elnora_tasks_deleteAttachment", ["tasks:write", "files:write"])).toEqual([]);
+    expect(checkToolScopes("elnora_tasks_get", ["tasks:read"], { includeMessages: true })).toEqual(["messages:read"]);
+    expect(checkToolScopes("elnora_tasks_get", ["tasks:read", "messages:read"], { includeMessages: true })).toEqual([]);
+  });
+
+  it("has no entry for elnora_tasks_withdrawQueued", () => {
+    expect(TOOL_SCOPES).not.toHaveProperty("elnora_tasks_withdrawQueued");
+  });
+
+  it.each(["elnora_tasks_attachments", "elnora_tasks_workRecord"])("%s needs tasks:read and files:read", (tool) => {
+    expect(checkToolScopes(tool, ["tasks:read"])).toEqual(["files:read"]);
+    expect(checkToolScopes(tool, ["files:read"])).toEqual(["tasks:read"]);
+    expect(checkToolScopes(tool, ["tasks:read", "files:read"])).toEqual([]);
+  });
+
   it("has entries for at least 80 tools", () => {
     const toolCount = Object.keys(TOOL_SCOPES).length;
     expect(toolCount).toBeGreaterThanOrEqual(80);

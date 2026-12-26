@@ -12,20 +12,29 @@
 
 import { mkdirSync, writeFileSync, readdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { z } from "zod";
 
 import { registerTaskTools } from "../src/tools/tasks.js";
 import { registerFileTools } from "../src/tools/files.js";
 import { registerProtocolTools } from "../src/tools/protocols.js";
-import { registerProjectTools } from "../src/tools/projects.js";
 import { registerOrgTools } from "../src/tools/orgs.js";
 import { registerFolderTools } from "../src/tools/folders.js";
+import { registerReviewTools } from "../src/tools/review.js";
 import { registerLibraryTools } from "../src/tools/library.js";
 import { registerSearchTools } from "../src/tools/search.js";
+import { registerRoutineTools } from "../src/tools/routines.js";
+import { registerSkillTools } from "../src/tools/skills.js";
+import { registerCreditsUsageTools } from "../src/tools/credits-usage.js";
+import { registerSourceTools } from "../src/tools/sources.js";
+import { registerConnectionTools } from "../src/tools/connections.js";
+import { registerModelTools } from "../src/tools/models.js";
+import { registerDesignTools } from "../src/tools/design.js";
+import { registerSecretTools } from "../src/tools/secrets.js";
+import { registerBulkTools } from "../src/tools/bulk.js";
 import { registerApiKeyTools } from "../src/tools/api-keys.js";
 import { registerAuditTools } from "../src/tools/audit.js";
 import { registerAccountTools } from "../src/tools/account.js";
 import { registerFeedbackTools } from "../src/tools/feedback.js";
-import { registerFlagTools } from "../src/tools/flags.js";
 import { registerHealthTools } from "../src/tools/health.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../src/services/response-formatter.js";
 
@@ -49,7 +58,7 @@ const OUTPUT_FIELDS = new Set(Object.keys(OUTPUT_OPTIONS_SCHEMA));
 interface ToolConfig {
 	title?: string;
 	description?: string;
-	inputSchema?: Record<string, unknown>;
+	inputSchema?: z.ZodRawShape | z.ZodType;
 	annotations?: Record<string, unknown>;
 }
 interface Captured {
@@ -87,16 +96,24 @@ const REGISTRATIONS: [string, (s: any, gc: any, gx: any) => void][] = [
 	["tasks", registerTaskTools],
 	["files", registerFileTools],
 	["protocols", registerProtocolTools],
-	["projects", registerProjectTools],
 	["orgs", registerOrgTools],
 	["folders", registerFolderTools],
+	["review", registerReviewTools],
 	["library", registerLibraryTools],
 	["search", registerSearchTools],
+	["routines", registerRoutineTools],
+	["skills", registerSkillTools],
+	["credits-usage", registerCreditsUsageTools],
+	["sources", registerSourceTools],
+	["connections", registerConnectionTools],
+	["models", registerModelTools],
+	["design", registerDesignTools],
+	["secrets", registerSecretTools],
+	["bulk", registerBulkTools],
 	["api-keys", registerApiKeyTools],
 	["audit", registerAuditTools],
 	["account", registerAccountTools],
 	["feedback", registerFeedbackTools],
-	["flags", registerFlagTools],
 	["health", registerHealthTools],
 ];
 
@@ -109,25 +126,10 @@ for (const [cat, fn] of REGISTRATIONS) {
 // ---------------------------------------------------------------------------
 // exclude staff-only tools from the PUBLIC catalog
 // ---------------------------------------------------------------------------
-// docs.elnora.ai is public. A handful of tools are SystemAdmin/staff-only (they
-// still work on the server for admins — this only stops them being *documented*).
-// We filter by the same markers the docs safety-scan enforces, so the generated
-// catalog can never trip the publish gate: an explicit name denylist (intent)
-// plus the "(admin)" / "SystemAdmin" description convention (auto-covers any new
-// staff-only tool that follows the same convention). The ToolAnnotations type is
-// a closed zod object, so a per-tool `internal` annotation isn't an option — the
-// docs generator is the right layer for this docs-publishing policy.
-const INTERNAL_TOOL_NAMES = new Set([
-	"elnora_account_users",
-	"elnora_account_addLegalDoc",
-	"elnora_account_updateLegalDoc",
-	"elnora_account_deleteLegalDoc",
-	"elnora_orgs_listAll",
-]);
+// docs.elnora.ai is public. A tool whose description says "(admin)" is for staff:
+// it is not documented, and the docs safety-scan refuses to publish that marker.
 function isInternalTool(t: Captured): boolean {
-	if (INTERNAL_TOOL_NAMES.has(t.name)) return true;
-	const desc = t.config.description ?? "";
-	return /\bSystemAdmin\b/.test(desc) || /\(admin\)/i.test(desc);
+	return /\(admin\)/i.test(t.config.description ?? "");
 }
 const excluded = tools.filter(isInternalTool).map((t) => t.name);
 for (let i = tools.length - 1; i >= 0; i--) {
@@ -161,95 +163,38 @@ interface ParamRow {
 	description: string;
 }
 
-// The mcp-server is on zod 3 (no z.toJSONSchema), so introspect schemas directly.
-// biome-ignore lint/suspicious/noExplicitAny: zod 3 internals are untyped here
-type AnyZod = { _def?: any; description?: string };
-
-function unwrap(s: AnyZod): {
-	inner: AnyZod;
-	optional: boolean;
-	hasDefault: boolean;
-	defaultValue: unknown;
-} {
-	let optional = false;
-	let hasDefault = false;
-	let defaultValue: unknown;
-	let cur: AnyZod = s;
-	for (let i = 0; i < 10 && cur?._def; i++) {
-		const tn = cur._def.typeName;
-		if (tn === "ZodOptional") {
-			optional = true;
-			cur = cur._def.innerType;
-		} else if (tn === "ZodDefault") {
-			hasDefault = true;
-			try {
-				defaultValue = cur._def.defaultValue();
-			} catch {
-				/* ignore */
-			}
-			cur = cur._def.innerType;
-		} else if (tn === "ZodNullable") {
-			cur = cur._def.innerType;
-		} else {
-			break;
-		}
-	}
-	return { inner: cur, optional, hasDefault, defaultValue };
+/** The parts of a JSON Schema that the tables show. */
+interface JsonSchema {
+	type?: string;
+	format?: string;
+	description?: string;
+	enum?: unknown[];
+	default?: unknown;
+	items?: JsonSchema;
+	properties?: Record<string, JsonSchema>;
+	required?: string[];
 }
 
-function zodType(s: AnyZod): { type: string; enumValues: unknown[] | null } {
-	const def = s?._def;
-	const tn = def?.typeName;
-	switch (tn) {
-		case "ZodString": {
-			const checks = def.checks ?? [];
-			// biome-ignore lint/suspicious/noExplicitAny: zod check shape
-			const fmt = checks.find((c: any) => ["uuid", "email", "url", "datetime", "cuid"].includes(c.kind));
-			return { type: fmt ? fmt.kind : "string", enumValues: null };
-		}
-		case "ZodNumber":
-			return { type: "number", enumValues: null };
-		case "ZodBoolean":
-			return { type: "boolean", enumValues: null };
-		case "ZodEnum":
-			return { type: "enum", enumValues: def.values };
-		case "ZodNativeEnum":
-			return { type: "enum", enumValues: Object.values(def.values ?? {}) };
-		case "ZodArray":
-			return { type: `${zodType(def.type).type}[]`, enumValues: null };
-		case "ZodObject":
-		case "ZodRecord":
-			return { type: "object", enumValues: null };
-		case "ZodLiteral":
-			return { type: typeof def.value, enumValues: [def.value] };
-		case "ZodUnion": {
-			const opts = (def.options ?? []).map((o: AnyZod) => zodType(unwrap(o).inner).type);
-			return { type: Array.from(new Set(opts)).join(" \\| ") || "any", enumValues: null };
-		}
-		default:
-			return { type: tn ? String(tn).replace(/^Zod/, "").toLowerCase() : "any", enumValues: null };
-	}
+function typeName(s: JsonSchema): string {
+	if (s.enum) return "enum";
+	if (s.type === "array") return `${typeName(s.items ?? {})}[]`;
+	// A union of objects has no type of its own.
+	return s.format ?? s.type ?? "object";
 }
 
-function describe(s: AnyZod): string | undefined {
-	return s?.description ?? s?._def?.description ?? undefined;
-}
-
-function paramRows(inputSchema: Record<string, unknown> | undefined): ParamRow[] {
+function paramRows(inputSchema: ToolConfig["inputSchema"]): ParamRow[] {
 	if (!inputSchema) return [];
-	return Object.entries(inputSchema)
+	const schema = inputSchema instanceof z.ZodType ? inputSchema : z.object(inputSchema);
+	const { properties = {}, required = [] } = z.toJSONSchema(schema, { io: "input" }) as JsonSchema;
+	return Object.entries(properties)
 		.filter(([name]) => !OUTPUT_FIELDS.has(name))
 		.sort(([a], [b]) => a.localeCompare(b))
-		.map(([name, raw]) => {
-			const s = raw as AnyZod;
-			const { inner, optional, hasDefault, defaultValue } = unwrap(s);
-			const { type, enumValues } = zodType(inner);
+		.map(([name, s]) => {
 			const parts: string[] = [];
-			const desc = describe(s) ?? describe(inner);
-			if (desc) parts.push(desc);
-			if (enumValues) parts.push(`One of: ${enumValues.map((v) => `\`${String(v)}\``).join(", ")}.`);
-			if (hasDefault && defaultValue !== undefined) parts.push(`Default: \`${String(defaultValue)}\`.`);
-			return { name, type, required: !optional && !hasDefault, description: parts.join(" ") };
+			if (s.description) parts.push(s.description);
+			if (s.enum) parts.push(`One of: ${s.enum.map((v) => `\`${String(v)}\``).join(", ")}.`);
+			if (s.default !== undefined) parts.push(`Default: \`${String(s.default)}\`.`);
+			return { name, type: typeName(s), required: required.includes(name), description: parts.join(" ") };
 		});
 }
 
@@ -284,19 +229,27 @@ function renderTool(t: Captured): string {
 // category metadata
 // ---------------------------------------------------------------------------
 const CATEGORY: Record<string, { title: string; blurb: string }> = {
-	tasks: { title: "Tasks", blurb: "Create tasks and drive the Elnora agent." },
-	files: { title: "Files", blurb: "Upload, manage, and organize workspace files." },
+	tasks: { title: "Tasks", blurb: "Create tasks, send messages, inspect provenance, and drive the Elnora agent." },
+	files: { title: "Files", blurb: "Upload, download, edit, version, share, and execute workspace files." },
 	protocols: { title: "Protocols", blurb: "Generate and optimize bioprotocols." },
-	projects: { title: "Projects", blurb: "Create and manage projects and members." },
-	orgs: { title: "Organizations", blurb: "Manage organizations, members, and invitations." },
+	orgs: { title: "Organizations", blurb: "View your organization, its members and billing status, change its settings, and export its data." },
 	folders: { title: "Folders", blurb: "Create and manage folders." },
+	review: { title: "Review", blurb: "Approve or reject proposed Knowledge Base changes." },
 	library: { title: "Library", blurb: "Manage your organization's shared library." },
 	search: { title: "Search", blurb: "Search across your knowledge base and content." },
-	"api-keys": { title: "API keys", blurb: "Create, list, and revoke API keys." },
+	routines: { title: "Routines", blurb: "Manage scheduled and command routines." },
+	skills: { title: "Skills", blurb: "Manage personal and organization skills." },
+	"credits-usage": { title: "Credits and usage", blurb: "View credits, usage, and spend limits, and manage saved usage views." },
+	sources: { title: "Knowledge sources", blurb: "Sync knowledge from SharePoint, OneDrive, and Google Drive." },
+	connections: { title: "Connections", blurb: "View providers and manage your personal connections." },
+	models: { title: "Models", blurb: "View the model catalogue and policy, and request a task budget increase." },
+	design: { title: "Design", blurb: "Manage your organization's design profile and logo." },
+	secrets: { title: "Saved secrets", blurb: "List saved secrets. Metadata only, never the values." },
+	bulk: { title: "Bulk", blurb: "Run up to 50 file, task, or review actions in one call." },
+	"api-keys": { title: "API keys", blurb: "List your API keys and read the creation policy." },
 	audit: { title: "Audit", blurb: "Read your organization's audit log." },
-	account: { title: "Account", blurb: "Manage your account profile and agreements." },
+	account: { title: "Account", blurb: "View your identity, and manage your profile and legal agreements." },
 	feedback: { title: "Feedback", blurb: "Submit product feedback." },
-	flags: { title: "Feature flags", blurb: "Read feature flags." },
 	health: { title: "Health", blurb: "Service health checks." },
 };
 

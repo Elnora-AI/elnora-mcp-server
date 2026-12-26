@@ -54,9 +54,9 @@ describe("Smoke test — tool surface consistency", () => {
     expect(orphanScopes).toEqual([]);
   });
 
-  it("all tool names use elnora_{group}_{action} convention", () => {
+  it("all tool names use elnora_{group} or elnora_{group}_{action} convention", () => {
     const malformed = registeredTools.filter(
-      (t) => !/^elnora_[a-z0-9-]+_[a-zA-Z0-9]+$/.test(t),
+      (t) => !/^elnora_[a-z0-9-]+(?:_[a-zA-Z0-9]+)?$/.test(t),
     );
     expect(malformed).toEqual([]);
   });
