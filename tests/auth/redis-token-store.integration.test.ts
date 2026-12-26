@@ -510,7 +510,7 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
         }
         expect(stranded).toEqual([]);
         expect(retryFailures).toBeGreaterThan(50);
-      });
+      }, 30_000); // 154 rounds against a real Redis
 
       it("asks for a new sign-in when Redis retired the refresh token and every answer since was lost", async () => {
         const outage = faultingStore((_script, count) => count >= 6, true);
