@@ -600,7 +600,7 @@ export function registerFolderTools(
     "elnora_folders_upload",
     {
       title: "elnora_folders_upload",
-      description: "Initiate a presigned upload directly into a specific KB folder.",
+      description: "Initiate a presigned upload directly into a specific KB folder. PUT the bytes with the header Content-Type set to the returned contentType, then call elnora_files_confirmUpload.",
       inputSchema: {
         folderId: z.string().uuid().describe("Folder UUID"),
         fileName: z.string().min(1).max(255).describe("Filename"),
@@ -622,8 +622,8 @@ export function registerFolderTools(
           contentType: contentType ?? guessMimeType(fileName),
         };
         if (taskId) body.taskId = taskId;
-        const result = await getClient().post(`/folders/${folderId}/files/upload`, body);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+        const result = await getClient().post<object>(`/folders/${folderId}/files/upload`, body);
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ...result, contentType: body.contentType }) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
@@ -634,7 +634,7 @@ export function registerFolderTools(
     "elnora_folders_uploadBatch",
     {
       title: "elnora_folders_uploadBatch",
-      description: "Batch-initiate presigned uploads (up to 50 files) directly into a KB folder.",
+      description: "Batch-initiate presigned uploads (up to 50 files) directly into a KB folder. For each item, PUT the bytes with the header Content-Type set to the returned contentType, then call elnora_files_confirmUpload.",
       inputSchema: {
         folderId: z.string().uuid().describe("Folder UUID"),
         items: z.array(z.object({
@@ -660,8 +660,9 @@ export function registerFolderTools(
           contentType: i.contentType ?? guessMimeType(i.fileName),
           ...(i.taskId ? { taskId: i.taskId } : {}),
         }));
-        const result = await getClient().post(`/folders/${folderId}/files/upload/batch`, { items: prepared });
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+        const result = await getClient().post<{ items: object[] }>(`/folders/${folderId}/files/upload/batch`, { items: prepared });
+        const started = result.items.map((item, i) => ({ ...item, contentType: prepared[i].contentType }));
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ...result, items: started }) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }

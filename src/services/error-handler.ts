@@ -141,3 +141,20 @@ export function handleApiError(error: unknown): string {
     : scrubbed;
   return `Error: Unexpected error: ${bounded}`;
 }
+
+/** Codes that say the request never left: there was no connection. */
+const NEVER_SENT = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"]);
+
+/**
+ * What to say after a message could not be sent. Without an answer, or with a gateway's 5xx, the platform may
+ * have taken it and started a paid run. A 503 is the platform's own "not taken".
+ */
+export function handleSendError(error: unknown, otherwise = "Retry with elnora_tasks_send."): string {
+  const detail = handleApiError(error).replace(/( — try again)?\.$/, "");
+  const status = axios.isAxiosError(error) ? error.response?.status : undefined;
+  const lost = axios.isAxiosError(error) &&
+    (status === undefined ? !NEVER_SENT.has(error.code ?? "") : status >= 500 && status !== 503);
+  return lost
+    ? `${detail}. The message may have been delivered: check elnora_tasks_get (isRunning) and elnora_tasks_messages before you send it again.`
+    : `${detail}. ${otherwise}`.trimEnd();
+}

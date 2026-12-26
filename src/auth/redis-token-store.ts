@@ -7,6 +7,7 @@ import { TokenStore } from "./token-store.js";
 const PREFIX_SESSION = "elnora:mcp:session:";
 const PREFIX_TOKEN = "elnora:mcp:token:";
 const PREFIX_REFRESH = "elnora:mcp:refresh:";
+const PREFIX_REFRESH_LOCK = "elnora:mcp:refresh-lock:";
 const PREFIX_VCACHE = "elnora:mcp:vcache:";
 const PREFIX_APIKEY_VCACHE = "elnora:mcp:apikey-vcache:";
 const PREFIX_REVOKED_GRANT = "elnora:mcp:revoked-grant:";
@@ -328,14 +329,6 @@ export class RedisTokenStore implements TokenStore {
 
   async updateTokenRecordIfExists(accessToken: string, record: TokenRecord, ttlSeconds: number): Promise<boolean> {
     const grantId = record.grantId || accessToken;
-    if (await this.isGrantRevoked(grantId)) {
-      await Promise.allSettled([
-        this.deleteTokenRecord(accessToken),
-        this.deleteValidationCache(accessToken),
-      ]);
-      return false;
-    }
-
     const result = await this.redis.call(
       "EVAL",
       UPDATE_TOKEN_RECORD_IF_EXISTS_LUA,
@@ -399,6 +392,14 @@ export class RedisTokenStore implements TokenStore {
 
   async deleteRefreshIndex(refreshToken: string): Promise<void> {
     await this.redis.del(`${PREFIX_REFRESH}${refreshToken}`);
+  }
+
+  async lockRefresh(refreshToken: string, ttlSeconds: number): Promise<boolean> {
+    return (await this.redis.set(`${PREFIX_REFRESH_LOCK}${refreshToken}`, "1", "EX", ttlSeconds, "NX")) === "OK";
+  }
+
+  async unlockRefresh(refreshToken: string): Promise<void> {
+    await this.redis.del(`${PREFIX_REFRESH_LOCK}${refreshToken}`);
   }
 
   private async restoreRefreshClaim(refreshToken: string, claimId: string, oldAccessToken: string): Promise<boolean> {

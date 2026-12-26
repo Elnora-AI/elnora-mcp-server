@@ -5,7 +5,7 @@ import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError, isRateLimited } from "../services/error-handler.js";
 import { withGuard } from "./with-guard.js";
-import { INLINE_UPLOAD_LIMIT_ERROR, MAX_INLINE_UPLOAD_BYTES } from "./files.js";
+import { decodeInlineContent, INLINE_UPLOAD_LIMIT_ERROR, MAX_INLINE_UPLOAD_BYTES } from "./files.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 import { isHazardFilename, guessMimeType, extractExtension } from "../lib/formats.generated.js";
 
@@ -143,9 +143,9 @@ export function registerBulkTools(
         }
         const uploads = p.uploads.map((u) => ({
           ...u,
-          bytes: u.encoding === "base64" ? Buffer.from(u.content, "base64") : Buffer.from(u.content, "utf8"),
+          bytes: decodeInlineContent(u.content, u.encoding),
         }));
-        if (uploads.reduce((total, u) => total + u.bytes.byteLength, 0) > MAX_INLINE_UPLOAD_BYTES) {
+        if (uploads.reduce((total, u) => total + (u.bytes?.byteLength ?? 0), 0) > MAX_INLINE_UPLOAD_BYTES) {
           return { content: [{ type: "text" as const, text: INLINE_UPLOAD_LIMIT_ERROR }], isError: true };
         }
         const outcomes = await mapConcurrent(uploads, Math.min(conc, 5), async ({ bytes, ...u }): Promise<ItemOutcome> => {
@@ -153,6 +153,7 @@ export function registerBulkTools(
           if (isHazardFilename(u.fileName)) {
             return { id: u.fileName, ok: false, error: `Blocked hazard extension '${extractExtension(u.fileName)}'` };
           }
+          if (!bytes) return { id: u.fileName, ok: false, error: "content is not valid base64" };
           if (bytes.byteLength === 0) {
             return { id: u.fileName, ok: false, error: "Uploaded file content cannot be empty" };
           }

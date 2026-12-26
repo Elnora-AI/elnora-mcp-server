@@ -17,6 +17,14 @@ jobs:
   build:
     name: Build and Test
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -27,6 +35,9 @@ jobs:
       - run: npm run build
       - run: npx tsc -p tsconfig.test.json --noEmit
       - run: npm test
+        env:
+          # Without it the tests of the Redis scripts are skipped.
+          REDIS_URL: redis://127.0.0.1:6379
       - name: Build container image
         run: docker build -t mcp-server:ci .
       - name: Smoke the built image

@@ -18,6 +18,17 @@ import {
 
 // Total per call. As base64 it fits in the 1 MB that a request may have.
 export const MAX_INLINE_UPLOAD_BYTES = 700 * 1024;
+export const INVALID_BASE64_ERROR = "Error: content is not valid base64.";
+
+/** Buffer.from skips characters that are not base64, which would store a damaged file. */
+export function decodeInlineContent(content: string, encoding?: string): Buffer | undefined {
+  if (encoding !== "base64") return Buffer.from(content, "utf8");
+  const base64 = content.replace(/^data:[^,]*;base64,/i, "").replace(/\s+/g, "");
+  return /^[A-Za-z0-9+/_-]*={0,2}$/.test(base64) && base64.replace(/=+$/, "").length % 4 !== 1
+    ? Buffer.from(base64, "base64")
+    : undefined;
+}
+
 export const INLINE_UPLOAD_LIMIT_ERROR =
   "Error: Inline uploads are limited to about 700 KB per call. For larger files use elnora_files_upload, PUT the bytes to its uploadUrl, then elnora_files_confirmUpload.";
 
@@ -106,7 +117,7 @@ export function registerFileTools(
     "elnora_files_list",
     {
       title: "elnora_files_list",
-      description: "List accessible workspace files with optional name substring, folder filter, and pagination.",
+      description: "List accessible workspace files with optional name substring, folder filter, and pagination. Looks only at the most recently changed matching files, so a large workspace is not listed in full: narrow with q or folderId, or list a whole folder with elnora_folders_files.",
       inputSchema: {
         q: z.string().max(255).optional().describe("Case-insensitive filename substring filter"),
         folderId: z.string().uuid().optional().describe("Filter to files placed directly in this folder UUID"),
@@ -124,13 +135,19 @@ export function registerFileTools(
         const { data, headers } = await getClient().getWithHeaders<unknown>("/folders/files", params);
         const totalHeader = headers["x-total-count"] ?? null;
         const truncatedHeader = headers["x-truncated"] ?? null;
+        const totalCount = totalHeader ? Number(totalHeader) : Array.isArray(data) ? data.length : 0;
+        const truncated = truncatedHeader === "true";
+        // Truncated on the last page: older files were never looked at, so there is no total.
+        const capped = truncated && page * pageSize >= totalCount;
         const envelope = totalHeader !== null || truncatedHeader !== null
           ? {
               items: data,
               page,
               pageSize,
-              totalCount: totalHeader ? Number(totalHeader) : Array.isArray(data) ? data.length : undefined,
-              truncated: truncatedHeader === "true",
+              ...(capped
+                ? { hint: "Last page, but not all files: only the most recently changed ones were looked at. Narrow with q or folderId, or use elnora_folders_files." }
+                : { totalCount }),
+              truncated,
             }
           : data;
         return { content: [{ type: "text" as const, text: JSON.stringify(envelope) }] };
@@ -227,7 +244,7 @@ export function registerFileTools(
     "elnora_files_upload",
     {
       title: "elnora_files_upload",
-      description: "Initiate a presigned upload (returns fileId, versionId, uploadUrl). For single-step content upload over MCP, use elnora_files_uploadContent.",
+      description: "Initiate a presigned upload (returns fileId, versionId, uploadUrl, contentType). PUT the bytes with the header Content-Type set to the returned contentType, then call elnora_files_confirmUpload. For single-step content upload over MCP, use elnora_files_uploadContent.",
       inputSchema: {
         fileName: z.string().min(1).max(255).describe("Filename"),
         fileSizeBytes: z.number().int().min(1).max(104_857_600).describe("File size in bytes (1 B to 100 MB)"),
@@ -252,8 +269,8 @@ export function registerFileTools(
           contentType: contentType ?? guessMimeType(fileName),
         };
         if (taskId) body.taskId = taskId;
-        const result = await getClient().post(folderId ? `/folders/${folderId}/files/upload` : "/files/upload", body);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+        const result = await getClient().post<object>(folderId ? `/folders/${folderId}/files/upload` : "/files/upload", body);
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ...result, contentType: body.contentType }) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
@@ -265,7 +282,7 @@ export function registerFileTools(
     {
       title: "elnora_files_uploadContent",
       description:
-        "Complete end-to-end 3-stage upload (initiate → presigned PUT → confirm with versionId) for ANY supported file format (text UTF-8 or binary base64, up to about 700 KB per call). For larger files use elnora_files_upload, PUT the bytes to its uploadUrl, then elnora_files_confirmUpload.",
+        "Complete end-to-end 3-stage upload (initiate → presigned PUT → confirm with versionId) for ANY supported file format (text UTF-8 or binary base64, up to about 700 KB per call). For larger files use elnora_files_upload, PUT the bytes to its uploadUrl with the header Content-Type set to its contentType, then elnora_files_confirmUpload.",
       inputSchema: {
         fileName: z.string().min(1).max(255).describe("Filename with extension (e.g. report.pdf, sample.fastq.gz, plate.xlsx, image.ome.tif)"),
         content: z.string().min(1).describe("File contents as UTF-8 text or base64 (set encoding='base64' for binary files)"),
@@ -284,7 +301,8 @@ export function registerFileTools(
           isError: true,
         };
       }
-      const bytes = encoding === "base64" ? Buffer.from(content, "base64") : Buffer.from(content, "utf8");
+      const bytes = decodeInlineContent(content, encoding);
+      if (!bytes) return { content: [{ type: "text" as const, text: INVALID_BASE64_ERROR }], isError: true };
       if (bytes.byteLength === 0) {
         return { content: [{ type: "text" as const, text: "Error: Uploaded file content cannot be empty." }], isError: true };
       }
@@ -317,7 +335,20 @@ export function registerFileTools(
           };
         }
         await client.putPresignedBytes(init.uploadUrl, bytes, mime);
-        const confirmed = await client.post(`/files/${init.fileId}/upload/confirm`, undefined, { params: { versionId: init.versionId } });
+        let confirmed: unknown;
+        try {
+          confirmed = await client.post(`/files/${init.fileId}/upload/confirm`, undefined, { params: { versionId: init.versionId } });
+        } catch (error) {
+          // The bytes are stored. With the ids the caller can still use elnora_files_confirmUpload.
+          return {
+            content: [{ type: "text" as const, text: JSON.stringify({
+              error: `${handleApiError(error).replace(/^Error:\s*/, "")} The bytes are stored: finish with elnora_files_confirmUpload.`,
+              fileId: init.fileId,
+              versionId: init.versionId,
+            }) }],
+            isError: true,
+          };
+        }
         const sha256 = createHash("sha256").update(bytes).digest("hex");
         return {
           content: [{
@@ -343,7 +374,7 @@ export function registerFileTools(
     "elnora_files_uploadBatch",
     {
       title: "elnora_files_uploadBatch",
-      description: "Batch-initiate presigned uploads for up to 50 files in one API call.",
+      description: "Batch-initiate presigned uploads for up to 50 files in one API call. For each item, PUT the bytes with the header Content-Type set to the returned contentType, then call elnora_files_confirmUpload.",
       inputSchema: {
         items: z.array(z.object({
           fileName: z.string().min(1).max(255),
@@ -375,7 +406,7 @@ export function registerFileTools(
       let lastError: unknown;
       for (const [folderId, indexes] of groups) {
         try {
-          const answer = await client.post<{ items: unknown[] }>(
+          const answer = await client.post<{ items: object[] }>(
             folderId ? `/folders/${folderId}/files/upload/batch` : "/files/upload/batch",
             {
               items: indexes.map((i) => ({
@@ -386,7 +417,9 @@ export function registerFileTools(
               })),
             },
           );
-          indexes.forEach((i, n) => { results[i] = answer.items[n]; });
+          indexes.forEach((i, n) => {
+            results[i] = { ...answer.items[n], contentType: items[i].contentType ?? guessMimeType(items[i].fileName) };
+          });
           anyAccepted = true;
         } catch (error) {
           lastError = error;
@@ -576,15 +609,13 @@ export function registerFileTools(
       description: "List versions of a file.",
       inputSchema: {
         fileId: z.string().uuid().describe("File UUID"),
-        page: z.number().int().min(1).default(1).describe("Page number"),
-        pageSize: z.number().int().min(1).max(100).default(25).describe("Results per page"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    withGuard("elnora_files_versions", getContext, async ({ fileId, page, pageSize }) => {
+    withGuard("elnora_files_versions", getContext, async ({ fileId }) => {
       try {
-        const result = await getClient().get(`/files/${fileId}/versions`, { page, pageSize });
+        const result = await getClient().get(`/files/${fileId}/versions`);
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
@@ -802,7 +833,7 @@ export function registerFileTools(
       description: "Fast filename search across all accessible KB and task files (excluding internal agent memory).",
       inputSchema: {
         q: z.string().max(255).optional().describe("Filename substring"),
-        limit: z.number().int().min(1).max(100).default(30).describe("Max results"),
+        limit: z.number().int().min(1).max(50).default(30).describe("Max results"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -824,7 +855,7 @@ export function registerFileTools(
       description: "Search legacy task attachments by filename.",
       inputSchema: {
         q: z.string().max(255).optional().describe("Filename substring"),
-        limit: z.number().int().min(1).max(100).default(30).describe("Max results"),
+        limit: z.number().int().min(1).max(50).default(30).describe("Max results"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -1022,7 +1053,7 @@ export function registerFileTools(
     "elnora_files_run",
     {
       title: "elnora_files_run",
-      description: "Run a script file in a task's sandbox (requires files:write and messages:write).",
+      description: "Run a script file in a task's sandbox. Uses credits for the sandbox time (requires files:write and messages:write).",
       inputSchema: {
         fileId: z.string().uuid().describe("Code file UUID"),
         taskId: z.string().uuid().describe("Task UUID providing the sandbox"),

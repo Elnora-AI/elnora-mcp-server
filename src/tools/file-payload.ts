@@ -70,6 +70,7 @@ export function inlineFilePayload(
     sha256: createHash("sha256").update(bytes).digest("hex"),
     encoding: asText ? "utf8" : "base64",
     content: asText ? (text ?? bytes.toString("utf8")) : bytes.toString("base64"),
+    ...(bytes.byteLength === 0 ? { hint: "The file is empty." } : {}),
     ...(asText && text === undefined
       ? { warning: "Some bytes are not valid UTF-8 and were replaced. Use encoding='base64' for the exact file." }
       : {}),

@@ -75,6 +75,7 @@ export function registerModelTools(
                 totalCount: models.length,
                 shownCount: filtered.length,
                 compact: true,
+                hint: "rates are USD per million tokens; with priceFrom the cheapest host's. Pass compact=false with q or author for host prices and all fields.",
                 models: filtered.map((m) => ({
                   id: m.id,
                   name: m.name,
@@ -84,6 +85,8 @@ export function registerModelTools(
                   contextLength: m.context_length ?? m.contextLength,
                   zdr: m.zdr,
                   roads: m.roads,
+                  rates: m.rates,
+                  unitPrices: m.unit_prices,
                   priceFrom: m.price_from ?? m.priceFrom,
                   ...(Array.isArray(m.off_reasons) && m.off_reasons.length > 0 ? { offReasons: m.off_reasons } : {}),
                 })),

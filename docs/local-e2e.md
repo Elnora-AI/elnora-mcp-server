@@ -31,17 +31,18 @@ In `elnora-mcp-server`:
 ```bash
 docker compose up -d    # starts redis for the MCP server's own token store
 cp .env.example .env
-# edit .env so ELNORA_API_URL points at http://host.docker.internal:5265/api/v1
+# edit .env: ELNORA_API_URL=http://localhost:5265/api/v1, PORT=3100 and
+# ELNORA_PUBLIC_URL=http://localhost:3100 (the web app uses 3000)
 npm install
-npm run dev
+npx tsx watch --env-file=.env src/index.ts
 ```
 
-Wait for `listening on :3000` (or the port from `.env`).
+Wait for `listening on :3100`.
 
 ## 4. Smoke-test via MCP Inspector
 
 ```bash
-npx @modelcontextprotocol/inspector http://localhost:3000/mcp
+npx @modelcontextprotocol/inspector http://localhost:3100/mcp
 ```
 
 In the Inspector UI:
@@ -61,7 +62,7 @@ In `elnora-cli`:
 
 ```bash
 pnpm exec tsx scripts/audit-mcp-parity.ts \
-  --live http://localhost:3000/mcp \
+  --live http://localhost:3100/mcp \
   --header "X-API-Key: <your-key>"
 ```
 
@@ -73,7 +74,7 @@ every scope lists fewer tools, and the audit reports the rest as missing.
 ```bash
 claude mcp remove elnora
 claude mcp add elnora --transport http --scope user \
-  http://localhost:3000/mcp --header "X-API-Key: <your-key>"
+  http://localhost:3100/mcp --header "X-API-Key: <your-key>"
 ```
 
 In a Claude Code session ask: "List my tasks via the elnora MCP server."

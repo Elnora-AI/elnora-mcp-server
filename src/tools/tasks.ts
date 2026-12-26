@@ -2,11 +2,12 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
-import { handleApiError } from "../services/error-handler.js";
+import { handleApiError, handleSendError } from "../services/error-handler.js";
 import { withGuard } from "./with-guard.js";
 import { inlineFilePayload, MAX_INLINE_DOWNLOAD_BYTES } from "./file-payload.js";
 import { OUTPUT_OPTIONS_SCHEMA, shapeResult } from "../services/response-formatter.js";
 import { CHARACTER_LIMIT } from "../constants.js";
+import { guessMimeType } from "../lib/formats.generated.js";
 
 /** Characters kept free for the cursor of a shorter page. */
 const PAGE_ENVELOPE_CHARS = 1_000;
@@ -143,22 +144,19 @@ export function registerTaskTools(
     withGuard("elnora_tasks_create", getContext, async ({ title, message, fileRefs, clientTimeZone }) => {
       try {
         const client = getClient();
-        const body: Record<string, unknown> = { title: title || "New Task" };
-        if (clientTimeZone) body.clientTimeZone = clientTimeZone;
-        const task = await client.post<{ id: string }>("/tasks", body);
+        const task = await client.post<{ id: string }>("/tasks", { title: title || "New Task" });
 
         const trimmedMessage = message?.trim();
         if (trimmedMessage && task?.id) {
           try {
-            const response = await client.sendMessage(task.id, trimmedMessage, fileRefs);
+            const response = await client.sendMessage(task.id, trimmedMessage, fileRefs, clientTimeZone);
             return { content: [{ type: "text" as const, text: JSON.stringify({ ...task, initialResponse: response }) }] };
           } catch (msgError) {
-            const detail = handleApiError(msgError).replace(/^Error:\s*/, "").replace(/\.$/, "");
             return {
               content: [{
                 type: "text" as const,
                 text: JSON.stringify({
-                  error: `Task created but initial message failed: ${detail}. Retry with elnora_tasks_send.`,
+                  error: `Task created but initial message failed: ${handleSendError(msgError).replace(/^Error:\s*/, "")}`,
                   taskId: task.id,
                 }),
               }],
@@ -193,7 +191,7 @@ export function registerTaskTools(
         const response = await getClient().sendMessage(taskId, message, fileRefs);
         return { content: [{ type: "text" as const, text: JSON.stringify(response) }] };
       } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+        return { content: [{ type: "text" as const, text: handleSendError(error, "") }], isError: true };
       }
     }),
   );
@@ -242,14 +240,14 @@ export function registerTaskTools(
     "elnora_tasks_update",
     {
       title: "elnora_tasks_update",
-      description: "Update a task's title or status.",
+      description: "Update a task's title or status. Status archived stops the task's running agent.",
       inputSchema: {
         taskId: z.string().uuid().describe("Task UUID"),
         title: z.string().max(200).optional().describe("New title"),
-        status: z.string().optional().describe("New status"),
+        status: z.enum(["active", "completed", "archived"]).optional().describe("New status"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_tasks_update", getContext, async ({ taskId, title, status }) => {
       try {
@@ -313,7 +311,7 @@ export function registerTaskTools(
     "elnora_tasks_attachments",
     {
       title: "elnora_tasks_attachments",
-      description: "List files attached to or referenced by a task (merges legacy attachments and KB file references; requires tasks:read and files:read).",
+      description: "List a task's older attachments. Its current input and output files are in elnora_tasks_get, field fileReferences (requires tasks:read and files:read).",
       inputSchema: {
         taskId: z.string().uuid().describe("Task UUID"),
         ...OUTPUT_OPTIONS_SCHEMA,
@@ -611,7 +609,7 @@ export function registerTaskTools(
     "elnora_tasks_renderedUpload",
     {
       title: "elnora_tasks_renderedUpload",
-      description: "Initiate upload of a rendered deliverable file (PDF/DOCX/PNG/etc.) linked to a task.",
+      description: "Initiate upload of a rendered deliverable file (PDF/DOCX/PNG/etc.) linked to a task. PUT the bytes with the header Content-Type set to the returned contentType, then call elnora_tasks_renderedConfirm.",
       inputSchema: {
         taskId: z.string().uuid().describe("Task UUID"),
         fileName: z.string().min(1).max(255).describe("Deliverable filename"),
@@ -626,14 +624,13 @@ export function registerTaskTools(
     },
     withGuard("elnora_tasks_renderedUpload", getContext, async ({ taskId, fileName, contentType, sizeBytes, sourceFileId, sourceVersionId, folderId }) => {
       try {
-        const body: Record<string, unknown> = { fileName };
-        if (contentType) body.contentType = contentType;
+        const body: Record<string, unknown> = { fileName, contentType: contentType || guessMimeType(fileName) };
         if (sizeBytes !== undefined) body.sizeBytes = sizeBytes;
         if (sourceFileId) body.sourceFileId = sourceFileId;
         if (sourceVersionId) body.sourceVersionId = sourceVersionId;
         if (folderId) body.folderId = folderId;
-        const result = await getClient().post(`/tasks/${taskId}/files/rendered`, body);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+        const result = await getClient().post<object>(`/tasks/${taskId}/files/rendered`, body);
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ...result, contentType: body.contentType }) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }

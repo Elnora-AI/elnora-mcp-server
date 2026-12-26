@@ -496,8 +496,9 @@ export class ElnoraApiClient {
 
   // --- Convenience methods used by tool handlers ---
 
-  async sendMessage(taskId: string, content: string, fileIds?: string[]): Promise<unknown> {
+  async sendMessage(taskId: string, content: string, fileIds?: string[], clientTimeZone?: string): Promise<unknown> {
     const body: Record<string, unknown> = { content };
+    if (clientTimeZone) body.clientTimeZone = clientTimeZone;
     if (fileIds && fileIds.length > 0) {
       body.referencedFileIds = fileIds;
     }

@@ -378,7 +378,7 @@ export function createApp(
     } catch (error) {
       transport?.close().catch(() => {});
       server?.close().catch(() => {});
-      console.error("MCP request error:", error);
+      console.error("MCP request error:", error instanceof Error ? error.stack : String(error));
       if (!res.headersSent) {
         res.status(500).json({ error: "internal_error", error_description: "MCP request failed" });
       }

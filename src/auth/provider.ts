@@ -70,6 +70,9 @@ type PlatformRenewal =
  */
 const CONCURRENT_RENEWAL_GRACE_MS = 1000;
 
+/** How long a refresh may hold its token: longer than the platform call can take. */
+const REFRESH_LOCK_SECONDS = 60;
+
 /**
  * Log labels for the platform's invalid_grant answers. They only name the reason: an invalid_grant answer means the
  * authorization code or refresh token itself is no longer accepted, so every one except PLATFORM_CLIENT_ID_MISMATCH (below)
@@ -447,6 +450,24 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     scopes?: string[],
     resource?: URL,
   ): Promise<OAuthTokens> {
+    // One refresh of a token at a time: a second one would spend the platform refresh token the first hands out.
+    if (!(await this.store.lockRefresh(refreshToken, REFRESH_LOCK_SECONDS))) {
+      logAuthEvent("refresh_already_in_progress", client.client_id);
+      throw new ServerError("Token refresh already in progress, please retry");
+    }
+    try {
+      return await this.refreshGrant(client, refreshToken, scopes, resource);
+    } finally {
+      await this.store.unlockRefresh(refreshToken).catch(() => undefined);
+    }
+  }
+
+  private async refreshGrant(
+    client: OAuthClientInformationFull,
+    refreshToken: string,
+    scopes?: string[],
+    resource?: URL,
+  ): Promise<OAuthTokens> {
     const accessTokenKey = await this.store.getRefreshIndex(refreshToken);
     if (!accessTokenKey) {
       logAuthEvent("refresh_token_rejected", client.client_id, { reason: "unknown_refresh_token" });
@@ -527,13 +548,6 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
         record.platformRefreshToken,
       );
       logAuthEvent("refresh_platform_token_revoked", client.client_id, { path: "refresh", reason: renewal.reason });
-      throw new InvalidGrantError("Refresh token is no longer valid");
-    }
-
-    // Revocation may have won the race while the platform refresh was in flight. The grant must
-    // still be indexed, recorded, and unrevoked before we persist anything or mint replacement tokens.
-    if (!(await this.grantStillCurrent(accessTokenKey, refreshToken, grantId))) {
-      logAuthEvent("refresh_token_rejected", client.client_id, { reason: "revoked_during_platform_refresh" });
       throw new InvalidGrantError("Refresh token is no longer valid");
     }
 
@@ -862,17 +876,6 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
         throw new ServerError("Platform token refresh unavailable, please retry");
       }
       if (renewal.kind === "renewed") {
-        // Ensure revocation did not win the race while platform refresh was in flight.
-        if (record.refreshToken && !(await this.grantStillCurrent(token, record.refreshToken, grantId))) {
-          if (await this.store.isGrantRevoked(grantId)) {
-            await Promise.allSettled([
-              this.store.deleteTokenRecord(token),
-              this.store.deleteValidationCache(token),
-            ]);
-          }
-          logAuthEvent("platform_token_refresh_discarded_revoked", record.clientId);
-          throw new InvalidTokenError("Access token has been revoked");
-        }
         const updatedRecord: TokenRecord = {
           ...record,
           grantId,

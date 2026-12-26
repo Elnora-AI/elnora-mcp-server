@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import crypto from "node:crypto";
+import { format } from "node:util";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import axios from "axios";
@@ -183,4 +184,19 @@ describe("POST /mcp tools/call", () => {
     for (const call of calls) expect(call).not.toHaveBeenCalled();
     expect(platformPost).not.toHaveBeenCalled();
   });
+});
+
+it("a store error does not put the access token into the log", async () => {
+  const token = await seedSignInToken(["tasks:read"]);
+  const record = (await store.getTokenRecord(token))!;
+  // ioredis puts the refused command, with its key, on the error it throws.
+  const refused = Object.assign(new Error("LOADING Redis is loading the dataset in memory"), { command: { name: "get", args: [`elnora:mcp:token:${token}`] } });
+  vi.spyOn(store, "getTokenRecord").mockResolvedValueOnce(record).mockRejectedValueOnce(refused);
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+  expect((await rpc({ Authorization: `Bearer ${token}` }, "tools/list")).status).toBe(500);
+
+  const logged = log.mock.calls.map((args) => format(...args)).join("\n");
+  expect(logged).toContain("LOADING Redis");
+  expect(logged).not.toContain(token);
 });

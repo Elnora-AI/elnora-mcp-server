@@ -11,6 +11,7 @@ export class InMemoryTokenStore implements TokenStore {
   private refreshIndex = new Map<string, string>();
   private validationCache = new Map<string, TokenValidation>();
   private apiKeyValidations = new Map<string, CachedApiKeyValidationResult | null>();
+  private refreshLocks = new Set<string>();
   private revokedGrants = new Set<string>();
   private grantLineage = new Map<string, { grantId: string; clientId: string; tokenType: "access" | "refresh" }>();
 
@@ -94,6 +95,17 @@ export class InMemoryTokenStore implements TokenStore {
 
   async deleteRefreshIndex(refreshToken: string): Promise<void> {
     this.refreshIndex.delete(refreshToken);
+  }
+
+  async lockRefresh(refreshToken: string, ttlSeconds: number): Promise<boolean> {
+    if (this.refreshLocks.has(refreshToken)) return false;
+    this.refreshLocks.add(refreshToken);
+    this.scheduleCleanup(() => this.refreshLocks.delete(refreshToken), ttlSeconds);
+    return true;
+  }
+
+  async unlockRefresh(refreshToken: string): Promise<void> {
+    this.refreshLocks.delete(refreshToken);
   }
 
   // --- Grant family revocation & atomic rotation ---

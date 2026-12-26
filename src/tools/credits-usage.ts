@@ -18,6 +18,9 @@ const FILTERS_BY_ACTION: Record<string, readonly (typeof USAGE_FILTERS)[number][
   eventsCsv: ["from", "to"],
 };
 
+/** These return groups or a whole window. The platform drops cursor and limit without a word. */
+const NO_PAGING = ["query", "queryCsv", "activityCsv", "myQuery", "myQueryCsv", "myActivityCsv"];
+
 /**
  * Consolidated Credits, Usage Ledger, Saved Views & Limits tool — covers all 26 machine-callable
  * credit, usage and limit endpoints in 1 compact tool.
@@ -77,9 +80,10 @@ export function registerCreditsUsageTools(
         category: z.string().max(60).optional().describe("Filter by usage category"),
         userId: z.number().int().positive().optional().describe("Filter by user ID"),
         cursor: z.string().max(200).optional().describe("Pagination cursor"),
-        limit: z.number().int().min(1).max(200).optional().describe("Max rows"),
+        limit: z.number().int().min(1).max(200).optional().describe("Max rows (activity, myActivity, events, orders)"),
+        top: z.number().int().min(1).max(50).optional().describe("Number of groups in query, queryCsv, myQuery and myQueryCsv (default 10)"),
         name: z.string().max(120).optional().describe("Saved view name (createView/updateView)"),
-        querySpec: z.record(z.string(), z.unknown()).optional().describe("Saved view UsageQueryRequest JSON (keys: range, from, to, tz, granularity, metric, by, thenBy, top, compare, model, category)"),
+        querySpec: z.record(z.string(), z.unknown()).optional().describe("Saved view UsageQueryRequest JSON (keys: range, from, to, tz, granularity, metric, by, thenBy, top, compare, model, category). Filters such as category, provider, item and member take a list: {\"range\":\"this_month\",\"by\":\"model\",\"category\":[\"research\"]}"),
         shared: z.boolean().optional().describe("Share saved view with org (createView/updateView)"),
         position: z.number().int().optional().describe("Display order (createView/updateView)"),
         ...OUTPUT_OPTIONS_SCHEMA,
@@ -100,6 +104,12 @@ export function registerCreditsUsageTools(
             isError: true,
           };
         }
+        if (NO_PAGING.includes(p.action) && (p.limit !== undefined || p.cursor !== undefined)) {
+          return {
+            content: [{ type: "text" as const, text: `Error: 'limit' and 'cursor' do not work with action '${p.action}'. Use 'top' for the number of groups in a query, or a shorter window.` }],
+            isError: true,
+          };
+        }
         const qParams: Record<string, string | number | undefined> = ownFilters
           ? Object.fromEntries(ownFilters.map((name) => [name, p[name]]))
           : {
@@ -115,6 +125,7 @@ export function registerCreditsUsageTools(
               provider: p.provider,
               category: p.category,
               member: p.userId,
+              top: p.top,
               cursor: p.cursor,
               limit: p.limit,
             };

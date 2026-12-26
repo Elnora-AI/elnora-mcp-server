@@ -27,6 +27,9 @@ export interface TokenStore {
   getRefreshIndex(refreshToken: string): Promise<string | undefined>;
   setRefreshIndex(refreshToken: string, accessToken: string, ttlSeconds: number): Promise<void>;
   deleteRefreshIndex(refreshToken: string): Promise<void>;
+  /** Reserve a refresh token for one refresh at a time; false while another request holds it. */
+  lockRefresh(refreshToken: string, ttlSeconds: number): Promise<boolean>;
+  unlockRefresh(refreshToken: string): Promise<void>;
 
   // --- Grant family revocation & atomic rotation ---
   /** Mark a grant family as revoked (tombstone) so concurrent or in-flight refreshes cannot keep rotated tokens alive. */

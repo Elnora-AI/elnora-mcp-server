@@ -52,6 +52,32 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
     createdAt: Math.floor(Date.now() / 1000),
   };
 
+  describe("the scripts themselves", () => {
+    it("does not bring a deleted record back", async () => {
+      await expect(store.updateTokenRecordIfExists("gone", { ...mockTokenRecord, accessToken: "gone" }, 60)).resolves.toBe(false);
+      expect(await cleanupRedis.exists(`${TEST_PREFIX}token:gone`)).toBe(0);
+    });
+
+    it("loses the claim when another server claimed the refresh token a moment earlier", async () => {
+      const record = { ...mockTokenRecord, accessToken: "old-a", refreshToken: "old-r", grantId: "g" };
+      await store.setTokenRecord("old-a", record, 60);
+      await store.setRefreshIndex("old-r", "old-a", 60);
+      const theirs = JSON.stringify({ pending: true, claimId: "theirs", oldAccessToken: "old-a", newAccessToken: "their-a", leaseUntil: Date.now() + 15_000 });
+      let raced = false;
+      const racing = new Proxy(cleanupRedis, {
+        get: (target, key) => key !== "call" ? Reflect.get(target, key, target).bind(target) : async (...args: [string, ...string[]]) => {
+          if (!raced) { raced = true; await cleanupRedis.set(`${TEST_PREFIX}refresh:old-r`, theirs, "EX", 60); }
+          return target.call(...args);
+        },
+      }) as unknown as RedisClientLike;
+      const next = { ...record, accessToken: "new-a", refreshToken: "new-r" };
+
+      await expect(new RedisTokenStore(racing).rotateGrantAtomically("old-a", "old-r", "g", next, 60)).resolves.toBe(false);
+      expect(await cleanupRedis.get(`${TEST_PREFIX}refresh:old-r`)).toBe(theirs);
+      expect(await cleanupRedis.exists(`${TEST_PREFIX}token:new-a`)).toBe(0);
+    });
+  });
+
   describe("ping", () => {
     it("succeeds when Redis is available", async () => {
       await expect(store.ping()).resolves.not.toThrow();
