@@ -24,7 +24,7 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   elnora_tasks_attachments: ["tasks:read"],
   elnora_tasks_attachmentContent: ["tasks:read", "files:read"],
   elnora_tasks_deleteAttachment: ["tasks:write", "files:write"],
-  elnora_tasks_withdrawQueued: ["tasks:write"],
+  elnora_tasks_withdrawQueued: ["tasks:write", "messages:write"],
   elnora_tasks_modelCalls: ["tasks:read"],
   elnora_tasks_usage: ["tasks:read"],
   elnora_tasks_workRecord: ["tasks:read"],
@@ -340,6 +340,10 @@ export function getRequiredScopesForCall(
     return [...actionMap[action]];
   }
 
+  // Reading a task with includeMessages=true also reads message content.
+  if (toolName === "elnora_tasks_get" && params?.includeMessages === true) {
+    return [...base, "messages:read"];
+  }
   // Creating a task with an initial message also dispatches a message.
   if (toolName === "elnora_tasks_create" && typeof params?.message === "string" && params.message.trim().length > 0) {
     return [...base, "messages:write"];

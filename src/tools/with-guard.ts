@@ -1,6 +1,7 @@
 import { RequestContext } from "../server.js";
 import { checkToolScopes, getRequiredScopesForCall, TOOL_SCOPES } from "./scope-guard.js";
 import { logToolInvocation } from "../middleware/tool-logging.js";
+import { handleApiError } from "../services/error-handler.js";
 import { formatToolResult } from "../services/response-formatter.js";
 
 /**
@@ -79,7 +80,7 @@ export function withGuard<T extends Record<string, unknown>>(
       return {
         content: [{
           type: "text" as const,
-          text: `Error: Unexpected error in ${toolName}: ${error instanceof Error ? error.message : String(error)}`,
+          text: handleApiError(error),
         }],
         isError: true,
       };
