@@ -1,12 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createHash } from "node:crypto";
-import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError } from "../services/error-handler.js";
-import { withGuard } from "./with-guard.js";
-import { CHARACTER_LIMIT } from "../constants.js";
-import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 import {
   FORMAT_COUNT,
   isHazardFilename,
@@ -14,6 +10,7 @@ import {
   guessMimeType,
   extractExtension,
 } from "../lib/formats.generated.js";
+import { registerFromCatalog } from "./registry-mount.js";
 
 const MAX_INLINE_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB inline over MCP JSON-RPC
 const MAX_INLINE_DOWNLOAD_BYTES = 5 * 1024 * 1024; // 5 MB inline return cap
@@ -41,45 +38,23 @@ export function registerFileTools(
   getClient: () => ElnoraApiClient,
   getContext: () => RequestContext,
 ): void {
-  server.registerTool(
-    "elnora_files_formats",
-    {
-      title: "elnora_files_formats",
-      description: `List the platform's supported file format catalog (${FORMAT_COUNT} catalogued formats, compound extensions, hazard denylist, and default-accept opaque binary policy).`,
-      inputSchema: {
-        live: z.boolean().default(true).describe("Fetch live /api/v1/formats from platform (falls back to bundled catalog)"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_formats", getContext, async ({ live }) => {
-      try {
-        if (live) {
-          const result = await getClient().get("/formats");
-          return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-        }
-        return { content: [{ type: "text" as const, text: JSON.stringify({ catalogCount: FORMAT_COUNT, defaultPolicy: "accept-opaque-binary" }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+  registerFromCatalog(server, "elnora_files_formats", getContext, async ({ live }: { live?: boolean }) => {
+    try {
+      if (live ?? true) {
+        const result = await getClient().get("/formats");
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       }
-    }),
-  );
+      return { content: [{ type: "text" as const, text: JSON.stringify({ catalogCount: FORMAT_COUNT, defaultPolicy: "accept-opaque-binary" }) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_list",
-    {
-      title: "elnora_files_list",
-      description: "List accessible workspace files with optional name substring, folder filter, and pagination.",
-      inputSchema: {
-        q: z.string().max(255).optional().describe("Case-insensitive filename substring filter"),
-        folderId: z.string().uuid().optional().describe("Filter to files placed directly in this folder UUID"),
-        page: z.number().int().min(1).default(1).describe("Page number"),
-        pageSize: z.number().int().min(1).max(200).default(50).describe("Results per page (max 200)"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_list", getContext, async ({ q, folderId, page, pageSize }) => {
+    getContext,
+    async ({ q, folderId, page, pageSize }: { q?: string; folderId?: string; page?: number; pageSize?: number }) => {
       try {
         const params: Record<string, string | number | undefined> = { page, pageSize };
         if (q) params.q = q;
@@ -100,69 +75,40 @@ export function registerFileTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
-  );
-
-  server.registerTool(
-    "elnora_files_get",
-    {
-      title: "elnora_files_get",
-      description: "Get metadata and version details of a specific file.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    withGuard("elnora_files_get", getContext, async ({ fileId }) => {
-      try {
-        const result = await getClient().get(`/files/${fileId}`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
   );
 
-  server.registerTool(
-    "elnora_files_content",
-    {
-      title: "elnora_files_content",
-      description: "Get the text content of a text-based file.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_content", getContext, async ({ fileId }) => {
-      try {
-        const result = await getClient().getFileContent(fileId);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
-  );
+  registerFromCatalog(server, "elnora_files_get", getContext, async ({ fileId }: { fileId: string }) => {
+    try {
+      const result = await getClient().get(`/files/${fileId}`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
 
-  server.registerTool(
+  registerFromCatalog(server, "elnora_files_content", getContext, async ({ fileId }: { fileId: string }) => {
+    try {
+      const result = await getClient().getFileContent(fileId);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
+
+  registerFromCatalog(
+    server,
     "elnora_files_create",
-    {
-      title: "elnora_files_create",
-      description: "Create a new workspace file (optionally with initial text content).",
-      inputSchema: {
-        name: z.string().min(1).max(255).describe("Filename"),
-        folder: z.string().uuid().optional().describe("Folder UUID"),
-        type: z.string().default("document").describe("File type: document, protocol, or upload"),
-        description: z.string().max(2000).optional().describe("Optional description"),
-        contentType: z.string().max(100).optional().describe("Optional MIME type (auto-detected from 449-format catalog if omitted)"),
-        content: z.string().max(CHARACTER_LIMIT).optional().describe("Optional initial UTF-8 text content"),
-        tags: z.array(z.string().max(64)).max(20).optional().describe("Optional tags"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    withGuard("elnora_files_create", getContext, async ({ name, folder, type, description, contentType, content, tags }) => {
+    getContext,
+    async ({ name, folder, type, description, contentType, content, tags }: {
+      name: string;
+      folder?: string;
+      type?: string;
+      description?: string;
+      contentType?: string;
+      content?: string;
+      tags?: string[];
+    }) => {
       if (isHazardFilename(name)) {
         return {
           content: [{ type: "text" as const, text: `Error: File extension '${extractExtension(name)}' is blocked by the platform hazard policy.` }],
@@ -172,7 +118,7 @@ export function registerFileTools(
       try {
         const body: Record<string, unknown> = {
           name,
-          fileType: type,
+          fileType: type ?? "document",
           contentType: contentType ?? guessMimeType(name),
         };
         if (folder) body.folderId = folder;
@@ -184,25 +130,20 @@ export function registerFileTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_upload",
-    {
-      title: "elnora_files_upload",
-      description: "Initiate a presigned upload (returns fileId, versionId, uploadUrl). For single-step content upload over MCP, use elnora_files_uploadContent.",
-      inputSchema: {
-        fileName: z.string().min(1).max(255).describe("Filename"),
-        fileSizeBytes: z.number().int().min(1).max(104_857_600).describe("File size in bytes (1 B to 100 MB)"),
-        contentType: z.string().max(100).optional().describe("MIME type (auto-detected from 449-format catalog if omitted)"),
-        folderId: z.string().uuid().optional().describe("Destination KB folder UUID"),
-        taskId: z.string().uuid().optional().describe("Optional task UUID to link this upload to"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    withGuard("elnora_files_upload", getContext, async ({ fileName, fileSizeBytes, contentType, folderId, taskId }) => {
+    getContext,
+    async ({ fileName, fileSizeBytes, contentType, folderId, taskId }: {
+      fileName: string;
+      fileSizeBytes: number;
+      contentType?: string;
+      folderId?: string;
+      taskId?: string;
+    }) => {
       if (isHazardFilename(fileName)) {
         return {
           content: [{ type: "text" as const, text: `Error: File extension '${extractExtension(fileName)}' is blocked by the platform hazard policy.` }],
@@ -222,27 +163,21 @@ export function registerFileTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_uploadContent",
-    {
-      title: "elnora_files_uploadContent",
-      description:
-        "Complete end-to-end 3-stage upload (initiate → presigned PUT → confirm with versionId) for ANY supported file format (text UTF-8 or binary base64, up to 10 MB inline).",
-      inputSchema: {
-        fileName: z.string().min(1).max(255).describe("Filename with extension (e.g. report.pdf, sample.fastq.gz, plate.xlsx, image.ome.tif)"),
-        content: z.string().min(1).describe("File contents as UTF-8 text or base64 (set encoding='base64' for binary files)"),
-        encoding: z.enum(["utf8", "base64"]).default("utf8").describe("Content encoding: utf8 (default) or base64"),
-        contentType: z.string().max(100).optional().describe("Optional MIME type override (auto-detected from 449-format catalog)"),
-        folderId: z.string().uuid().optional().describe("Optional destination KB folder UUID"),
-        taskId: z.string().uuid().optional().describe("Optional task UUID to link this upload to"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    withGuard("elnora_files_uploadContent", getContext, async ({ fileName, content, encoding, contentType, folderId, taskId }) => {
+    getContext,
+    async ({ fileName, content, encoding, contentType, folderId, taskId }: {
+      fileName: string;
+      content: string;
+      encoding?: "utf8" | "base64";
+      contentType?: string;
+      folderId?: string;
+      taskId?: string;
+    }) => {
       if (isHazardFilename(fileName)) {
         return {
           content: [{ type: "text" as const, text: `Error: File extension '${extractExtension(fileName)}' is blocked by the platform hazard policy.` }],
@@ -295,27 +230,16 @@ export function registerFileTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_uploadBatch",
-    {
-      title: "elnora_files_uploadBatch",
-      description: "Batch-initiate presigned uploads for up to 50 files in one API call.",
-      inputSchema: {
-        items: z.array(z.object({
-          fileName: z.string().min(1).max(255),
-          fileSizeBytes: z.number().int().min(1).max(104_857_600),
-          contentType: z.string().max(100).optional(),
-          folderId: z.string().uuid().optional(),
-          taskId: z.string().uuid().optional(),
-        })).min(1).max(50).describe("Files to initiate uploads for"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    withGuard("elnora_files_uploadBatch", getContext, async ({ items }) => {
+    getContext,
+    async ({ items }: {
+      items: { fileName: string; fileSizeBytes: number; contentType?: string; folderId?: string; taskId?: string }[];
+    }) => {
       for (const item of items) {
         if (isHazardFilename(item.fileName)) {
           return {
@@ -337,45 +261,30 @@ export function registerFileTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_confirmUpload",
-    {
-      title: "elnora_files_confirmUpload",
-      description: "Confirm a completed presigned file upload (passes required ?versionId= query parameter).",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID from upload initiation"),
-        versionId: z.string().uuid().describe("Version UUID from upload initiation"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_confirmUpload", getContext, async ({ fileId, versionId }) => {
+    getContext,
+    async ({ fileId, versionId }: { fileId: string; versionId: string }) => {
       try {
         const result = await getClient().post(`/files/${fileId}/upload/confirm`, undefined, { params: { versionId } });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_download",
-    {
-      title: "elnora_files_download",
-      description: "Binary-safe download of any file format. Returns UTF-8 text for text formats or base64 + SHA-256 + contentType for binary files (PDF/DOCX/PNG/XLSX/H5AD/etc.).",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        encoding: z.enum(["auto", "utf8", "base64"]).default("auto").describe("Output encoding: auto (UTF-8 for text, base64 for binary), utf8, or base64"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_download", getContext, async ({ fileId, encoding }) => {
+    getContext,
+    async ({ fileId, encoding }: { fileId: string; encoding?: "auto" | "utf8" | "base64" }) => {
       try {
+        const enc = encoding ?? "auto";
         const { data: bytes, contentType, headers, exceededLimit, sizeBytes } = await getClient().getBytes(
           `/files/${fileId}/download`,
           undefined,
@@ -411,8 +320,8 @@ export function registerFileTools(
 
         const sha256 = createHash("sha256").update(bytes).digest("hex");
         const looksText =
-          encoding === "utf8" ||
-          (encoding === "auto" &&
+          enc === "utf8" ||
+          (enc === "auto" &&
             !bytes.subarray(0, Math.min(bytes.length, 8192)).includes(0) &&
             (contentType.startsWith("text/") ||
               contentType.includes("json") ||
@@ -438,25 +347,20 @@ export function registerFileTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_update",
-    {
-      title: "elnora_files_update",
-      description: "Update a file's metadata (name, description, folder, or tags).",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        name: z.string().min(1).max(255).optional().describe("New name"),
-        description: z.string().max(2000).optional().describe("New description"),
-        folder: z.string().uuid().optional().describe("New folder UUID"),
-        tags: z.array(z.string().max(64)).max(20).optional().describe("Replacement tags"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_update", getContext, async ({ fileId, name, description, folder, tags }) => {
+    getContext,
+    async ({ fileId, name, description, folder, tags }: {
+      fileId: string;
+      name?: string;
+      description?: string;
+      folder?: string;
+      tags?: string[];
+    }) => {
       if (name && isHazardFilename(name)) {
         return { content: [{ type: "text" as const, text: `Error: File extension '${extractExtension(name)}' is blocked by hazard policy.` }], isError: true };
       }
@@ -474,64 +378,32 @@ export function registerFileTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
-  );
-
-  server.registerTool(
-    "elnora_files_archive",
-    {
-      title: "elnora_files_archive",
-      description: "Archive (soft-delete) a file.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
-    withGuard("elnora_files_archive", getContext, async ({ fileId }) => {
-      try {
-        await getClient().del(`/files/${fileId}`);
-        return { content: [{ type: "text" as const, text: JSON.stringify({ archived: true, fileId }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
   );
 
-  server.registerTool(
-    "elnora_files_archived",
-    {
-      title: "elnora_files_archived",
-      description: "List archived files you can restore.",
-      inputSchema: {
-        limit: z.number().int().min(1).max(100).default(50).describe("Max archived files (1-100)"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_archived", getContext, async ({ limit }) => {
-      try {
-        const result = await getClient().get("/files/archived", { limit });
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
-  );
+  registerFromCatalog(server, "elnora_files_archive", getContext, async ({ fileId }: { fileId: string }) => {
+    try {
+      await getClient().del(`/files/${fileId}`);
+      return { content: [{ type: "text" as const, text: JSON.stringify({ archived: true, fileId }) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
 
-  server.registerTool(
+  registerFromCatalog(server, "elnora_files_archived", getContext, async ({ limit }: { limit?: number }) => {
+    try {
+      const result = await getClient().get("/files/archived", { limit });
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
+
+  registerFromCatalog(
+    server,
     "elnora_files_restore",
-    {
-      title: "elnora_files_restore",
-      description: "Restore an archived file (or, if versionId is passed, restore that specific version).",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        versionId: z.string().uuid().optional().describe("Optional version UUID; if omitted, restores an archived file"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_restore", getContext, async ({ fileId, versionId }) => {
+    getContext,
+    async ({ fileId, versionId }: { fileId: string; versionId?: string }) => {
       try {
         const path = versionId ? `/files/${fileId}/versions/${versionId}/restore` : `/files/${fileId}/restore`;
         const result = await getClient().post(path, {});
@@ -539,115 +411,77 @@ export function registerFileTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_restoreVersion",
-    {
-      title: "elnora_files_restoreVersion",
-      description: "Restore a file to a specific historical version.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        versionId: z.string().uuid().describe("Version UUID to restore"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_restoreVersion", getContext, async ({ fileId, versionId }) => {
+    getContext,
+    async ({ fileId, versionId }: { fileId: string; versionId: string }) => {
       try {
         const result = await getClient().post(`/files/${fileId}/versions/${versionId}/restore`, {});
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_versions",
-    {
-      title: "elnora_files_versions",
-      description: "List versions of a file.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        page: z.number().int().min(1).default(1).describe("Page number"),
-        pageSize: z.number().int().min(1).max(100).default(25).describe("Results per page"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_versions", getContext, async ({ fileId, page, pageSize }) => {
+    getContext,
+    async ({ fileId, page, pageSize }: { fileId: string; page?: number; pageSize?: number }) => {
       try {
         const result = await getClient().get(`/files/${fileId}/versions`, { page, pageSize });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_versionContent",
-    {
-      title: "elnora_files_versionContent",
-      description: "Get the raw content of a specific file version.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        versionId: z.string().uuid().describe("Version UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_versionContent", getContext, async ({ fileId, versionId }) => {
+    getContext,
+    async ({ fileId, versionId }: { fileId: string; versionId: string }) => {
       try {
         const result = await getClient().get(`/files/${fileId}/versions/${versionId}/content`);
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_createVersion",
-    {
-      title: "elnora_files_createVersion",
-      description: "Create a new text version of a file.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        content: z.string().min(1).max(CHARACTER_LIMIT).describe("Version content"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    withGuard("elnora_files_createVersion", getContext, async ({ fileId, content }) => {
+    getContext,
+    async ({ fileId, content }: { fileId: string; content: string }) => {
       try {
         const result = await getClient().post(`/files/${fileId}/versions`, { content });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_edit",
-    {
-      title: "elnora_files_edit",
-      description: "Apply structured text.replace or office.text edit operations to a file version.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        baseVersionId: z.string().uuid().describe("Base version UUID the edits target"),
-        ops: z.array(z.record(z.string(), z.unknown())).max(1000).describe("Edit operations (text.replace or office.text)"),
-        encoding: z.string().max(32).optional().describe("Text encoding (default utf-8)"),
-        bom: z.boolean().optional().describe("Whether base starts with a BOM"),
-        sessionId: z.string().max(128).optional().describe("Optional edit session ID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    withGuard("elnora_files_edit", getContext, async ({ fileId, baseVersionId, ops, encoding, bom, sessionId }) => {
+    getContext,
+    async ({ fileId, baseVersionId, ops, encoding, bom, sessionId }: {
+      fileId: string;
+      baseVersionId: string;
+      ops: Record<string, unknown>[];
+      encoding?: string;
+      bom?: boolean;
+      sessionId?: string;
+    }) => {
       try {
         const body: Record<string, unknown> = { baseVersionId, ops };
         if (encoding !== undefined) body.encoding = encoding;
@@ -658,377 +492,224 @@ export function registerFileTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_officeText",
-    {
-      title: "elnora_files_officeText",
-      description: "Extract structured editable text runs from an Office document (DOCX/PPTX/XLSX).",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        versionId: z.string().uuid().optional().describe("Optional specific version UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_officeText", getContext, async ({ fileId, versionId }) => {
+    getContext,
+    async ({ fileId, versionId }: { fileId: string; versionId?: string }) => {
       try {
         const result = await getClient().get(`/files/${fileId}/office-text`, versionId ? { versionId } : undefined);
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_promote",
-    {
-      title: "elnora_files_promote",
-      description: "Promote a file to a new visibility level.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        visibility: z.string().min(1).describe("Target visibility level"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_promote", getContext, async ({ fileId, visibility }) => {
+    getContext,
+    async ({ fileId, visibility }: { fileId: string; visibility: string }) => {
       try {
         const result = await getClient().post(`/files/${fileId}/promote`, { visibility });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
-  );
-
-  server.registerTool(
-    "elnora_files_fork",
-    {
-      title: "elnora_files_fork",
-      description: "Fork a file into your workspace.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    withGuard("elnora_files_fork", getContext, async ({ fileId }) => {
-      try {
-        const result = await getClient().post(`/files/${fileId}/fork`, {});
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
   );
 
-  server.registerTool(
+  registerFromCatalog(server, "elnora_files_fork", getContext, async ({ fileId }: { fileId: string }) => {
+    try {
+      const result = await getClient().post(`/files/${fileId}/fork`, {});
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
+
+  registerFromCatalog(
+    server,
     "elnora_files_copy",
-    {
-      title: "elnora_files_copy",
-      description: "Copy a file into a destination Knowledge Base folder.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("Source file UUID"),
-        destinationFolderId: z.string().uuid().describe("Destination folder UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    withGuard("elnora_files_copy", getContext, async ({ fileId, destinationFolderId }) => {
+    getContext,
+    async ({ fileId, destinationFolderId }: { fileId: string; destinationFolderId: string }) => {
       try {
         const result = await getClient().post(`/files/${fileId}/copy`, { destinationFolderId });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_workingCopy",
-    {
-      title: "elnora_files_workingCopy",
-      description: "Create a task-scoped working copy of a file (passes taskId as query parameter).",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        taskId: z.string().uuid().describe("Associated task UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    withGuard("elnora_files_workingCopy", getContext, async ({ fileId, taskId }) => {
+    getContext,
+    async ({ fileId, taskId }: { fileId: string; taskId: string }) => {
       try {
         const result = await getClient().post(`/files/${fileId}/working-copy`, undefined, { params: { taskId } });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
-  );
-
-  server.registerTool(
-    "elnora_files_commit",
-    {
-      title: "elnora_files_commit",
-      description: "Commit a file's working copy back to its source file.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("Working copy file UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    withGuard("elnora_files_commit", getContext, async ({ fileId }) => {
-      try {
-        const result = await getClient().post(`/files/${fileId}/commit`, {});
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
   );
 
-  server.registerTool(
+  registerFromCatalog(server, "elnora_files_commit", getContext, async ({ fileId }: { fileId: string }) => {
+    try {
+      const result = await getClient().post(`/files/${fileId}/commit`, {});
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
+
+  registerFromCatalog(
+    server,
     "elnora_files_search",
-    {
-      title: "elnora_files_search",
-      description: "Fast filename search across all accessible KB and task files (excluding internal agent memory).",
-      inputSchema: {
-        q: z.string().max(255).optional().describe("Filename substring"),
-        limit: z.number().int().min(1).max(100).default(30).describe("Max results"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_search", getContext, async ({ q, limit }) => {
+    getContext,
+    async ({ q, limit }: { q?: string; limit?: number }) => {
       try {
         const result = await getClient().get("/files/search", { q, limit });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_searchAttachments",
-    {
-      title: "elnora_files_searchAttachments",
-      description: "Search legacy task attachments by filename.",
-      inputSchema: {
-        q: z.string().max(255).optional().describe("Filename substring"),
-        limit: z.number().int().min(1).max(100).default(30).describe("Max results"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_searchAttachments", getContext, async ({ q, limit }) => {
+    getContext,
+    async ({ q, limit }: { q?: string; limit?: number }) => {
       try {
         const result = await getClient().get("/attachments/search", { q, limit });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_searchContent",
-    {
-      title: "elnora_files_searchContent",
-      description: "Full-text search inside accessible file contents.",
-      inputSchema: {
-        query: z.string().min(1).max(1000).describe("Search query"),
-        page: z.number().int().min(1).default(1).describe("Page number"),
-        pageSize: z.number().int().min(1).max(100).default(25).describe("Results per page"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_searchContent", getContext, async ({ query, page, pageSize }) => {
+    getContext,
+    async ({ query, page, pageSize }: { query: string; page?: number; pageSize?: number }) => {
       try {
         const result = await getClient().get("/search/file-content", { q: query, page, pageSize });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_move",
-    {
-      title: "elnora_files_move",
-      description: "Move a file to a different Knowledge Base folder.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        parentFolderId: z.string().uuid().describe("Destination KB folder UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_move", getContext, async ({ fileId, parentFolderId }) => {
+    getContext,
+    async ({ fileId, parentFolderId }: { fileId: string; parentFolderId: string }) => {
       try {
         const result = await getClient().patch(`/files/${fileId}/move`, { parentFolderId });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_share",
-    {
-      title: "elnora_files_share",
-      description: "Share a file with a user or the whole organization (default role: editor).",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        userId: z.number().int().positive().optional().describe("User ID to share with (omit when using orgWide)"),
-        orgWide: z.boolean().default(false).describe("Share with everyone in the organization"),
-        role: z.enum(["viewer", "editor", "admin"]).default("editor").describe("Access role"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    withGuard("elnora_files_share", getContext, async ({ fileId, userId, orgWide, role }) => {
-      if (orgWide === (userId !== undefined)) {
+    getContext,
+    async ({ fileId, userId, orgWide, role }: {
+      fileId: string;
+      userId?: number;
+      orgWide?: boolean;
+      role?: "viewer" | "editor" | "admin";
+    }) => {
+      const isOrgWide = Boolean(orgWide);
+      const effectiveRole = role ?? "editor";
+      if (isOrgWide === (userId !== undefined)) {
         return { content: [{ type: "text" as const, text: JSON.stringify({ error: "Specify exactly one recipient: either userId or orgWide." }) }], isError: true };
       }
       try {
-        const body = orgWide ? { isOrgWide: true, role } : { userId, role };
+        const body = isOrgWide ? { isOrgWide: true, role: effectiveRole } : { userId, role: effectiveRole };
         const result = await getClient().post(`/files/${fileId}/share`, body);
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_files_unshare",
-    {
-      title: "elnora_files_unshare",
-      description: "Revoke a file share by its ACE ID.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        aceId: z.string().uuid().describe("Share ACE UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_unshare", getContext, async ({ fileId, aceId }) => {
+    getContext,
+    async ({ fileId, aceId }: { fileId: string; aceId: string }) => {
       try {
         await getClient().del(`/files/${fileId}/share/${aceId}`);
         return { content: [{ type: "text" as const, text: JSON.stringify({ revoked: true, fileId, aceId }) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
-  );
-
-  server.registerTool(
-    "elnora_files_shares",
-    {
-      title: "elnora_files_shares",
-      description: "List current shares on a file.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    withGuard("elnora_files_shares", getContext, async ({ fileId }) => {
-      try {
-        const result = await getClient().get(`/files/${fileId}/shares`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
   );
 
-  server.registerTool(
-    "elnora_files_access",
-    {
-      title: "elnora_files_access",
-      description: "Inspect effective ACL / permissions for a file (inherited vs direct grants).",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_access", getContext, async ({ fileId }) => {
-      try {
-        const result = await getClient().get(`/files/${fileId}/access`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
-  );
+  registerFromCatalog(server, "elnora_files_shares", getContext, async ({ fileId }: { fileId: string }) => {
+    try {
+      const result = await getClient().get(`/files/${fileId}/shares`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
 
-  server.registerTool(
-    "elnora_files_extraction",
-    {
-      title: "elnora_files_extraction",
-      description: "Get text/OCR/Docling extraction status for an uploaded file.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_extraction", getContext, async ({ fileId }) => {
-      try {
-        const result = await getClient().get(`/files/${fileId}/extraction`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
-  );
+  registerFromCatalog(server, "elnora_files_access", getContext, async ({ fileId }: { fileId: string }) => {
+    try {
+      const result = await getClient().get(`/files/${fileId}/access`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
 
-  server.registerTool(
-    "elnora_files_retryExtraction",
-    {
-      title: "elnora_files_retryExtraction",
-      description: "Re-queue failed text/OCR extraction for a file.",
-      inputSchema: {
-        fileId: z.string().uuid().describe("File UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_files_retryExtraction", getContext, async ({ fileId }) => {
-      try {
-        const result = await getClient().post(`/files/${fileId}/extraction/retry`, {});
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
-  );
+  registerFromCatalog(server, "elnora_files_extraction", getContext, async ({ fileId }: { fileId: string }) => {
+    try {
+      const result = await getClient().get(`/files/${fileId}/extraction`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
 
-  server.registerTool(
+  registerFromCatalog(server, "elnora_files_retryExtraction", getContext, async ({ fileId }: { fileId: string }) => {
+    try {
+      const result = await getClient().post(`/files/${fileId}/extraction/retry`, {});
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
+
+  registerFromCatalog(
+    server,
     "elnora_files_run",
-    {
-      title: "elnora_files_run",
-      description: "Execute a script/code file inside a task's E2B sandbox (requires files:write and messages:write).",
-      inputSchema: {
-        fileId: z.string().uuid().describe("Code file UUID"),
-        taskId: z.string().uuid().describe("Task UUID providing the sandbox"),
-        language: z.string().min(1).max(64).describe("Script language (Python, R, or Shell)"),
-        versionId: z.string().uuid().optional().describe("Optional specific file version UUID (defaults to head)"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    withGuard("elnora_files_run", getContext, async ({ fileId, taskId, language, versionId }) => {
+    getContext,
+    async ({ fileId, taskId, language, versionId }: {
+      fileId: string;
+      taskId: string;
+      language: string;
+      versionId?: string;
+    }) => {
       try {
         const body: Record<string, unknown> = { taskId, language: normalizeRunLanguage(language) };
         if (versionId) body.versionId = versionId;
@@ -1037,6 +718,6 @@ export function registerFileTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 }

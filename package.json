@@ -12,6 +12,8 @@
     "start": "node dist/index.js",
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
+    "registry:sync": "tsx scripts/sync-registry.ts",
+    "registry:check": "tsx scripts/sync-registry.ts --check",
     "docs:reference": "tsx scripts/gen-docs-reference.ts",
     "clean": "node --input-type=commonjs -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true})\"",
     "test": "vitest run",
