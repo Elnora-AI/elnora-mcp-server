@@ -7,7 +7,7 @@ import { withGuard } from "./with-guard.js";
 import { inlineFilePayload, MAX_INLINE_DOWNLOAD_BYTES } from "./file-payload.js";
 import { OUTPUT_OPTIONS_SCHEMA, shapeResult } from "../services/response-formatter.js";
 import { CHARACTER_LIMIT } from "../constants.js";
-import { guessMimeType } from "../lib/formats.generated.js";
+import { guessMimeType } from "../lib/formats.js";
 
 /** Characters kept free for the cursor of a shorter page. */
 const PAGE_ENVELOPE_CHARS = 1_000;

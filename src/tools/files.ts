@@ -14,7 +14,7 @@ import {
   isHazardFilename,
   guessMimeType,
   extractExtension,
-} from "../lib/formats.generated.js";
+} from "../lib/formats.js";
 
 // Total per call. As base64 it fits in the 1 MB that a request may have.
 export const MAX_INLINE_UPLOAD_BYTES = 700 * 1024;

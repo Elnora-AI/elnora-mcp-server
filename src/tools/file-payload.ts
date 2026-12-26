@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { BoundedBytesResult } from "../services/elnora-api-client.js";
-import { isBinaryFilename } from "../lib/formats.generated.js";
+import { isBinaryFilename } from "../lib/formats.js";
 
 export const MAX_INLINE_DOWNLOAD_BYTES = 5 * 1024 * 1024; // 5 MB inline return cap
 

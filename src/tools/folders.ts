@@ -7,7 +7,7 @@ import { handleApiError, isRateLimited } from "../services/error-handler.js";
 import { withGuard } from "./with-guard.js";
 import { type BatchUploadItem, withContentType } from "./files.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
-import { isHazardFilename, guessMimeType, extractExtension } from "../lib/formats.generated.js";
+import { isHazardFilename, guessMimeType, extractExtension } from "../lib/formats.js";
 
 /**
  * Knowledge Base folder tools — full platform parity (tree walk, CRUD, copy, archive/restore,
