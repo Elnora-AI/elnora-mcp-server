@@ -52,7 +52,7 @@ describe("Tool Registration", () => {
       library: ["elnora_library_files", "elnora_library_folders", "elnora_library_createFolder", "elnora_library_renameFolder", "elnora_library_deleteFolder"],
       apiKeys: ["elnora_api-keys_list", "elnora_api-keys_getPolicy"],
       audit: ["elnora_audit_list"],
-      account: ["elnora_whoami", "elnora_account_get", "elnora_account_update", "elnora_account_agreements", "elnora_account_acceptTerms"],
+      account: ["elnora_whoami", "elnora_account_get", "elnora_account_update", "elnora_account_agreements"],
       feedback: ["elnora_feedback_submit"],
       health: ["elnora_health_check"],
       protocols: ["elnora_protocols_generate"],

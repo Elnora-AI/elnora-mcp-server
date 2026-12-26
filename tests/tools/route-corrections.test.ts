@@ -112,6 +112,7 @@ describe("route corrections & security removals", () => {
     const removed = [
       "elnora_account_delete",
       "elnora_account_users",
+      "elnora_account_acceptTerms",
       "elnora_account_addLegalDoc",
       "elnora_account_updateLegalDoc",
       "elnora_account_deleteLegalDoc",

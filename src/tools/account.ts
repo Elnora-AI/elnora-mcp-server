@@ -99,25 +99,4 @@ export function registerAccountTools(
       }
     }),
   );
-
-  server.registerTool(
-    "elnora_account_acceptTerms",
-    {
-      title: "elnora_account_acceptTerms",
-      description: "Accept a user agreement / terms of service document version.",
-      inputSchema: {
-        documentVersionId: z.string().min(1).max(255).describe("Document version ID to accept"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    withGuard("elnora_account_acceptTerms", getContext, async ({ documentVersionId }) => {
-      try {
-        const result = await getClient().post("/userAgreement/userAgreement", { documentVersionId });
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
-  );
 }

@@ -123,7 +123,7 @@ export const SCOPE_DESCRIPTIONS: Record<string, string> = {
   "audit:read": "View your organization audit log",
   "api-keys:read": "View API key metadata and creation policy (creating/revoking keys stays browser-only)",
   "account:read": "View your account profile and legal agreements",
-  "account:write": "Update your profile and accept legal agreements (account deletion stays browser-only)",
+  "account:write": "Update your profile (accepting legal agreements and account deletion stay browser-only)",
   "feedback:write": "Submit product feedback",
 };
 

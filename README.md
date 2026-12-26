@@ -108,7 +108,7 @@ connect with an API key that has them.
 | `audit:read` | The organization's audit log |
 | `secrets:read` | The list of saved secrets (metadata only, never the values) |
 | `api-keys:read` | The list of your API keys and the creation policy |
-| `account:write` | Changes to your profile, and accepting agreements |
+| `account:write` | Changes to your profile |
 | `connections:write` | Changes to your personal connections |
 
 A hosted (web) connector gets read-only access, and none of these seven.
@@ -148,8 +148,8 @@ The scopes of the connection decide which tools it lists, for sign-ins and for A
 also depends on your role in the organization. `elnora_whoami` shows your organization, role, and scopes.
 
 Some changes are made only in the [Elnora web app](https://platform.elnora.ai), also when you connect with an API
-key: organization members and invitations, billing and payment, SSO, creating or revoking API keys, and deleting
-your account. Accept an invitation from its link in your browser.
+key: organization members and invitations, billing and payment, SSO, creating or revoking API keys, accepting legal
+agreements, and deleting your account. Accept an invitation from its link in your browser.
 
 ## Capabilities
 
@@ -174,7 +174,7 @@ your account. Accept an invitation from its link in your browser.
 | Organizations | Settings, exports; read members, invitations, billing status, and SSO status |
 | API Keys | List your keys and read the creation policy |
 | Audit | Query organization audit logs |
-| Account | View your identity, and manage your profile and agreements |
+| Account | View your identity and agreements, and manage your profile |
 | Feedback | Submit platform feedback |
 | Health | Verify API connectivity |
 

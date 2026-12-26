@@ -141,7 +141,6 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   elnora_account_get: ["account:read"],
   elnora_account_update: ["account:write"],
   elnora_account_agreements: ["account:read"],
-  elnora_account_acceptTerms: ["account:write"],
 
   // API Keys (read-only; create/revoke/setPolicy require an interactive user session)
   "elnora_api-keys_list": ["api-keys:read"],

@@ -248,7 +248,7 @@ const CATEGORY: Record<string, { title: string; blurb: string }> = {
 	bulk: { title: "Bulk", blurb: "Run up to 50 file, task, or review actions in one call." },
 	"api-keys": { title: "API keys", blurb: "List your API keys and read the creation policy." },
 	audit: { title: "Audit", blurb: "Read your organization's audit log." },
-	account: { title: "Account", blurb: "View your identity, and manage your profile and legal agreements." },
+	account: { title: "Account", blurb: "View your identity and legal agreements, and manage your profile." },
 	feedback: { title: "Feedback", blurb: "Submit product feedback." },
 	health: { title: "Health", blurb: "Service health checks." },
 };
