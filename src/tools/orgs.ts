@@ -271,12 +271,8 @@ export function registerOrgTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_orgs_sso", getContext, async ({ orgId }) => {
-      try {
-        const result = await getClient().get(`/organizations/${orgId}/sso`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get(`/organizations/${orgId}/sso`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -295,41 +291,25 @@ export function registerOrgTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     withGuard("elnora_orgs_export", getContext, async ({ action, orgId, jobId, reason }) => {
-      try {
-        const client = getClient();
-        if (action === "request") {
-          const result = await client.post(`/organizations/${orgId}/exports`, {}, reason ? { params: { reason } } : undefined);
-          return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-        }
-        if (!jobId) {
-          return { content: [{ type: "text" as const, text: `Error: jobId is required for action '${action}'.` }], isError: true };
-        }
-        if (action === "status") {
-          const result = await client.get(`/organizations/${orgId}/exports/${jobId}`);
-          return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-        }
-        const maxInline = 2 * 1024 * 1024;
-        const { data: bytes, contentType, exceededLimit, sizeBytes } = await client.getBytesFollowingTrustedStorageRedirect(
-          `/organizations/${orgId}/exports/${jobId}/download`,
-          reason ? { reason } : undefined,
-          maxInline,
-        );
-        if (exceededLimit || bytes.byteLength > maxInline) {
-          return {
-            content: [{
-              type: "text" as const,
-              text: JSON.stringify({
-                orgId,
-                jobId,
-                contentType,
-                sizeBytes,
-                truncated: true,
-                hint: "Export exceeds 2 MB inline MCP cap; download via CLI 'elnora orgs export-download --output-file <path>'.",
-              }),
-            }],
-          };
-        }
-        const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const client = getClient();
+      if (action === "request") {
+        const result = await client.post(`/organizations/${orgId}/exports`, {}, reason ? { params: { reason } } : undefined);
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+      }
+      if (!jobId) {
+        return { content: [{ type: "text" as const, text: `Error: jobId is required for action '${action}'.` }], isError: true };
+      }
+      if (action === "status") {
+        const result = await client.get(`/organizations/${orgId}/exports/${jobId}`);
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+      }
+      const maxInline = 2 * 1024 * 1024;
+      const { data: bytes, contentType, exceededLimit, sizeBytes } = await client.getBytesFollowingTrustedStorageRedirect(
+        `/organizations/${orgId}/exports/${jobId}/download`,
+        reason ? { reason } : undefined,
+        maxInline,
+      );
+      if (exceededLimit || bytes.byteLength > maxInline) {
         return {
           content: [{
             type: "text" as const,
@@ -337,16 +317,28 @@ export function registerOrgTools(
               orgId,
               jobId,
               contentType,
-              sizeBytes: bytes.byteLength,
-              sha256,
-              encoding: "base64",
-              content: bytes.toString("base64"),
+              sizeBytes,
+              truncated: true,
+              hint: "Export exceeds 2 MB inline MCP cap; download via CLI 'elnora orgs export-download --output-file <path>'.",
             }),
           }],
         };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      return {
+        content: [{
+          type: "text" as const,
+          text: JSON.stringify({
+            orgId,
+            jobId,
+            contentType,
+            sizeBytes: bytes.byteLength,
+            sha256,
+            encoding: "base64",
+            content: bytes.toString("base64"),
+          }),
+        }],
+      };
     }, { holdsFile: ({ action }) => action === "download" }),
   );
 }

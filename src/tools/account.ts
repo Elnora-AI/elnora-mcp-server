@@ -23,12 +23,8 @@ export function registerAccountTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_whoami", getContext, async () => {
-      try {
-        const result = await getClient().get("/auth/whoami");
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get("/auth/whoami");
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 

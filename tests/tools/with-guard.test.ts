@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { refuseHiddenTool, withGuard } from "../../src/tools/with-guard.js";
 import type { RequestContext } from "../../src/server.js";
+import { handleApiError } from "../../src/services/error-handler.js";
 import type { ElnoraApiClient } from "../../src/services/elnora-api-client.js";
 
 function makeContext(scopes: string[]): RequestContext {
@@ -132,6 +133,24 @@ describe("withGuard", () => {
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toContain("Unexpected error");
     expect(result.content[0].text).toContain("unexpected crash");
+  });
+
+  it.each([
+    ["a platform refusal", Object.assign(new Error("Request failed"), { isAxiosError: true, response: { status: 404, headers: {}, data: { message: "No such file" } } })],
+    ["a lost connection", Object.assign(new Error("reset"), { isAxiosError: true, code: "ECONNRESET" })],
+    ["any other error", new Error("boom")],
+  ])("%s answers and logs the same, whether the handler throws it or answers with it", async (_what, error) => {
+    const run = async (handler: () => Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }>) => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      const answer = await withGuard("elnora_files_get", () => makeContext(["files:read"]), handler)({ fileId: "f-1" });
+      const lines = log.mock.calls.map(([line]) => ({ ...JSON.parse(String(line)), timestamp: "", durationMs: 0 }));
+      log.mockRestore();
+      return { answer, lines };
+    };
+
+    const thrown = await run(async () => { throw error; });
+    expect(thrown).toEqual(await run(async () => ({ content: [{ type: "text", text: handleApiError(error) }], isError: true })));
+    expect(thrown.lines).toMatchObject([{ type: "tool_invocation", success: false }]);
   });
 
   it("sets isError on handler failure results", async () => {

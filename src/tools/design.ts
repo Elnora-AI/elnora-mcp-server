@@ -2,7 +2,6 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
-import { handleApiError } from "../services/error-handler.js";
 import { actionsOf } from "./scope-guard.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
@@ -31,38 +30,34 @@ export function registerDesignTools(
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_design", getContext, async (p) => {
-      try {
-        const client = getClient();
-        let result: unknown;
-        switch (p.action) {
-          case "get":
-            result = await client.get("/design-profile");
-            break;
-          case "update":
-            if (!p.content) {
-              return { content: [{ type: "text" as const, text: "Error: content is required for action 'update'." }], isError: true };
-            }
-            result = await client.put("/design-profile", { content: p.content });
-            break;
-          case "reset":
-            await client.del("/design-profile");
-            result = { reset: true };
-            break;
-          case "uploadLogo":
-            if (!p.mime || !p.data) {
-              return { content: [{ type: "text" as const, text: "Error: mime and data (base64) are required for action 'uploadLogo'." }], isError: true };
-            }
-            result = await client.put("/design-profile/logo", { mime: p.mime, data: p.data });
-            break;
-          case "deleteLogo":
-            await client.del("/design-profile/logo");
-            result = { deletedLogo: true };
-            break;
-        }
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+      const client = getClient();
+      let result: unknown;
+      switch (p.action) {
+        case "get":
+          result = await client.get("/design-profile");
+          break;
+        case "update":
+          if (!p.content) {
+            return { content: [{ type: "text" as const, text: "Error: content is required for action 'update'." }], isError: true };
+          }
+          result = await client.put("/design-profile", { content: p.content });
+          break;
+        case "reset":
+          await client.del("/design-profile");
+          result = { reset: true };
+          break;
+        case "uploadLogo":
+          if (!p.mime || !p.data) {
+            return { content: [{ type: "text" as const, text: "Error: mime and data (base64) are required for action 'uploadLogo'." }], isError: true };
+          }
+          result = await client.put("/design-profile/logo", { mime: p.mime, data: p.data });
+          break;
+        case "deleteLogo":
+          await client.del("/design-profile/logo");
+          result = { deletedLogo: true };
+          break;
       }
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 }

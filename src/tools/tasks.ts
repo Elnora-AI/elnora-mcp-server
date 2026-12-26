@@ -381,12 +381,8 @@ export function registerTaskTools(
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_tasks_deleteAttachment", getContext, async ({ taskId, attachmentId }) => {
-      try {
-        await getClient().del(`/tasks/${taskId}/attachments/${attachmentId}`);
-        return { content: [{ type: "text" as const, text: JSON.stringify({ deleted: true, taskId, attachmentId }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      await getClient().del(`/tasks/${taskId}/attachments/${attachmentId}`);
+      return { content: [{ type: "text" as const, text: JSON.stringify({ deleted: true, taskId, attachmentId }) }] };
     }),
   );
 
@@ -406,15 +402,11 @@ export function registerTaskTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_tasks_modelCalls", getContext, async ({ taskId, limit, cursor, ids, used }) => {
-      try {
-        const params: Record<string, string | number | undefined> = { limit, used: used ? "true" : "false" };
-        if (cursor) params.cursor = cursor;
-        if (ids && ids.length > 0) params.ids = ids.join(",");
-        const result = await getClient().get(`/tasks/${taskId}/model-calls`, params);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const params: Record<string, string | number | undefined> = { limit, used: used ? "true" : "false" };
+      if (cursor) params.cursor = cursor;
+      if (ids && ids.length > 0) params.ids = ids.join(",");
+      const result = await getClient().get(`/tasks/${taskId}/model-calls`, params);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -430,12 +422,8 @@ export function registerTaskTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_tasks_usage", getContext, async ({ taskId }) => {
-      try {
-        const result = await getClient().get(`/tasks/${taskId}/usage`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get(`/tasks/${taskId}/usage`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -451,12 +439,8 @@ export function registerTaskTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_tasks_workRecord", getContext, async ({ taskId }) => {
-      try {
-        const result = await getClient().get(`/tasks/${taskId}/work-record`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get(`/tasks/${taskId}/work-record`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -474,12 +458,8 @@ export function registerTaskTools(
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_tasks_cancel", getContext, async ({ taskId }) => {
-      try {
-        const result = await getClient().post(`/tasks/${taskId}/cancel`, {});
-        return { content: [{ type: "text" as const, text: JSON.stringify(result ?? { cancelled: true, taskId }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().post(`/tasks/${taskId}/cancel`, {});
+      return { content: [{ type: "text" as const, text: JSON.stringify(result ?? { cancelled: true, taskId }) }] };
     }),
   );
 
@@ -495,12 +475,8 @@ export function registerTaskTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_tasks_agents", getContext, async ({ taskId }) => {
-      try {
-        const result = await getClient().get(`/tasks/${taskId}/agents`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get(`/tasks/${taskId}/agents`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -518,36 +494,32 @@ export function registerTaskTools(
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_tasks_stopAgents", getContext, async ({ taskId, agentId }) => {
-      try {
-        const client = getClient();
-        if (agentId) {
-          const result = await client.post(`/tasks/${taskId}/agents/stop`, { address: agentId });
-          return { content: [{ type: "text" as const, text: JSON.stringify(result ?? { stopped: true, taskId, address: agentId }) }] };
-        }
-        const listing = await client.get<Record<string, unknown>>(`/tasks/${taskId}/agents`);
-        const agents = Array.isArray(listing?.agents) ? (listing.agents as Record<string, unknown>[]) : [];
-        const targets = agents
-          .filter((a) => {
-            const addr = String(a.address ?? "");
-            if (!addr || addr === "main") return false;
-            if (typeof a.stoppable === "boolean") return a.stoppable;
-            return a.status === undefined || a.status === "busy";
-          })
-          .map((a) => String(a.address));
-        const stopped: unknown[] = [];
-        for (const address of targets) {
-          try {
-            const res = await client.post(`/tasks/${taskId}/agents/stop`, { address });
-            stopped.push({ address, result: res });
-          } catch (stopErr) {
-            const status = (stopErr as { response?: { status?: number } })?.response?.status;
-            if (status !== 404) throw stopErr;
-          }
-        }
-        return { content: [{ type: "text" as const, text: JSON.stringify({ taskId, stoppedCount: stopped.length, stopped }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+      const client = getClient();
+      if (agentId) {
+        const result = await client.post(`/tasks/${taskId}/agents/stop`, { address: agentId });
+        return { content: [{ type: "text" as const, text: JSON.stringify(result ?? { stopped: true, taskId, address: agentId }) }] };
       }
+      const listing = await client.get<Record<string, unknown>>(`/tasks/${taskId}/agents`);
+      const agents = Array.isArray(listing?.agents) ? (listing.agents as Record<string, unknown>[]) : [];
+      const targets = agents
+        .filter((a) => {
+          const addr = String(a.address ?? "");
+          if (!addr || addr === "main") return false;
+          if (typeof a.stoppable === "boolean") return a.stoppable;
+          return a.status === undefined || a.status === "busy";
+        })
+        .map((a) => String(a.address));
+      const stopped: unknown[] = [];
+      for (const address of targets) {
+        try {
+          const res = await client.post(`/tasks/${taskId}/agents/stop`, { address });
+          stopped.push({ address, result: res });
+        } catch (stopErr) {
+          const status = (stopErr as { response?: { status?: number } })?.response?.status;
+          if (status !== 404) throw stopErr;
+        }
+      }
+      return { content: [{ type: "text" as const, text: JSON.stringify({ taskId, stoppedCount: stopped.length, stopped }) }] };
     }),
   );
 
@@ -563,12 +535,8 @@ export function registerTaskTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_tasks_jobs", getContext, async ({ taskId }) => {
-      try {
-        const result = await getClient().get(`/tasks/${taskId}/jobs`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get(`/tasks/${taskId}/jobs`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -586,13 +554,9 @@ export function registerTaskTools(
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_tasks_cancelJobs", getContext, async ({ taskId, jobId }) => {
-      try {
-        const body = jobId ? { ids: [jobId] } : {};
-        const result = await getClient().post(`/tasks/${taskId}/jobs/cancel`, body);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result ?? { cancelled: true, taskId }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const body = jobId ? { ids: [jobId] } : {};
+      const result = await getClient().post(`/tasks/${taskId}/jobs/cancel`, body);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result ?? { cancelled: true, taskId }) }] };
     }),
   );
 
@@ -608,12 +572,8 @@ export function registerTaskTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_tasks_runLimits", getContext, async ({ taskId }) => {
-      try {
-        const result = await getClient().get(`/tasks/${taskId}/run-limits`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get(`/tasks/${taskId}/run-limits`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -635,17 +595,13 @@ export function registerTaskTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     withGuard("elnora_tasks_renderedUpload", getContext, async ({ taskId, fileName, contentType, sizeBytes, sourceFileId, sourceVersionId, folderId }) => {
-      try {
-        const body: Record<string, unknown> = { fileName, contentType: contentType || guessMimeType(fileName) };
-        if (sizeBytes !== undefined) body.sizeBytes = sizeBytes;
-        if (sourceFileId) body.sourceFileId = sourceFileId;
-        if (sourceVersionId) body.sourceVersionId = sourceVersionId;
-        if (folderId) body.folderId = folderId;
-        const result = await getClient().post<object>(`/tasks/${taskId}/files/rendered`, body);
-        return { content: [{ type: "text" as const, text: JSON.stringify({ ...result, contentType: body.contentType }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const body: Record<string, unknown> = { fileName, contentType: contentType || guessMimeType(fileName) };
+      if (sizeBytes !== undefined) body.sizeBytes = sizeBytes;
+      if (sourceFileId) body.sourceFileId = sourceFileId;
+      if (sourceVersionId) body.sourceVersionId = sourceVersionId;
+      if (folderId) body.folderId = folderId;
+      const result = await getClient().post<object>(`/tasks/${taskId}/files/rendered`, body);
+      return { content: [{ type: "text" as const, text: JSON.stringify({ ...result, contentType: body.contentType }) }] };
     }),
   );
 
@@ -663,12 +619,8 @@ export function registerTaskTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_tasks_renderedConfirm", getContext, async ({ taskId, fileId, versionId }) => {
-      try {
-        const result = await getClient().post(`/tasks/${taskId}/files/rendered/${fileId}/confirm`, { versionId });
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().post(`/tasks/${taskId}/files/rendered/${fileId}/confirm`, { versionId });
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 }

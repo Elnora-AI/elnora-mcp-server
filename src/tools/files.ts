@@ -134,15 +134,11 @@ export function registerFileTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_files_formats", getContext, async ({ live }) => {
-      try {
-        if (live) {
-          const result = await getClient().get("/formats");
-          return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-        }
-        return { content: [{ type: "text" as const, text: JSON.stringify({ catalogCount: FORMAT_COUNT, defaultPolicy: "accept-opaque-binary" }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+      if (live) {
+        const result = await getClient().get("/formats");
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       }
+      return { content: [{ type: "text" as const, text: JSON.stringify({ catalogCount: FORMAT_COUNT, defaultPolicy: "accept-opaque-binary" }) }] };
     }),
   );
 
@@ -540,12 +536,8 @@ export function registerFileTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_files_archived", getContext, async ({ limit }) => {
-      try {
-        const result = await getClient().get("/files/archived", { limit });
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get("/files/archived", { limit });
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -585,12 +577,8 @@ export function registerFileTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_files_restoreVersion", getContext, async ({ fileId, versionId }) => {
-      try {
-        const result = await getClient().post(`/files/${fileId}/versions/${versionId}/restore`, {});
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().post(`/files/${fileId}/versions/${versionId}/restore`, {});
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -675,16 +663,12 @@ export function registerFileTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     withGuard("elnora_files_edit", getContext, async ({ fileId, baseVersionId, ops, encoding, bom, sessionId }) => {
-      try {
-        const body: Record<string, unknown> = { baseVersionId, ops };
-        if (encoding !== undefined) body.encoding = encoding;
-        if (bom !== undefined) body.bom = bom;
-        if (sessionId !== undefined) body.sessionId = sessionId;
-        const result = await getClient().post(`/files/${fileId}/edits`, body);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const body: Record<string, unknown> = { baseVersionId, ops };
+      if (encoding !== undefined) body.encoding = encoding;
+      if (bom !== undefined) body.bom = bom;
+      if (sessionId !== undefined) body.sessionId = sessionId;
+      const result = await getClient().post(`/files/${fileId}/edits`, body);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -701,12 +685,8 @@ export function registerFileTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_files_officeText", getContext, async ({ fileId, versionId }) => {
-      try {
-        const result = await getClient().get(`/files/${fileId}/office-text`, versionId ? { versionId } : undefined);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get(`/files/${fileId}/office-text`, versionId ? { versionId } : undefined);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -766,12 +746,8 @@ export function registerFileTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     withGuard("elnora_files_copy", getContext, async ({ fileId, destinationFolderId }) => {
-      try {
-        const result = await getClient().post(`/files/${fileId}/copy`, { destinationFolderId });
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().post(`/files/${fileId}/copy`, { destinationFolderId });
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -831,12 +807,8 @@ export function registerFileTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_files_search", getContext, async ({ q, limit }) => {
-      try {
-        const result = await getClient().get("/files/search", { q, limit });
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get("/files/search", { q, limit });
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -853,12 +825,8 @@ export function registerFileTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_files_searchAttachments", getContext, async ({ q, limit }) => {
-      try {
-        const result = await getClient().get("/attachments/search", { q, limit });
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get("/attachments/search", { q, limit });
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -990,12 +958,8 @@ export function registerFileTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_files_access", getContext, async ({ fileId }) => {
-      try {
-        const result = await getClient().get(`/files/${fileId}/access`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get(`/files/${fileId}/access`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -1011,12 +975,8 @@ export function registerFileTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_files_extraction", getContext, async ({ fileId }) => {
-      try {
-        const result = await getClient().get(`/files/${fileId}/extraction`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get(`/files/${fileId}/extraction`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -1032,12 +992,8 @@ export function registerFileTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_files_retryExtraction", getContext, async ({ fileId }) => {
-      try {
-        const result = await getClient().post(`/files/${fileId}/extraction/retry`, {});
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().post(`/files/${fileId}/extraction/retry`, {});
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -1056,14 +1012,10 @@ export function registerFileTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     withGuard("elnora_files_run", getContext, async ({ fileId, taskId, language, versionId }) => {
-      try {
-        const body: Record<string, unknown> = { taskId, language: normalizeRunLanguage(language) };
-        if (versionId) body.versionId = versionId;
-        const result = await getClient().post(`/files/${fileId}/run`, body, { timeout: LONG_REQUEST_TIMEOUT_MS });
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const body: Record<string, unknown> = { taskId, language: normalizeRunLanguage(language) };
+      if (versionId) body.versionId = versionId;
+      const result = await getClient().post(`/files/${fileId}/run`, body, { timeout: LONG_REQUEST_TIMEOUT_MS });
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 }

@@ -2,7 +2,6 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
-import { handleApiError } from "../services/error-handler.js";
 import { actionsOf } from "./scope-guard.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
@@ -55,74 +54,70 @@ export function registerRoutineTools(
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     withGuard("elnora_routines", getContext, async (p) => {
-      try {
-        const client = getClient();
-        const needId = (): string => {
-          if (!p.routineId) throw new Error(`routineId is required for action '${p.action}'.`);
-          return p.routineId;
-        };
-        let result: unknown;
-        switch (p.action) {
-          case "list":
-            result = await client.get("/routines", { page: p.page, pageSize: p.pageSize });
-            break;
-          case "orgList":
-            result = await client.get("/routines/organization", { page: p.page, pageSize: p.pageSize });
-            break;
-          case "get":
-            result = withPendingApproval(await client.get(`/routines/${needId()}`));
-            break;
-          case "versions":
-            result = await client.get(`/routines/${needId()}/versions`, p.version !== undefined ? { version: p.version } : undefined);
-            break;
-          case "create": {
-            if (!p.name || !p.instructions) {
-              return { content: [{ type: "text" as const, text: "Error: name and instructions are required for action 'create'." }], isError: true };
-            }
-            const body: Record<string, unknown> = { name: p.name, instructions: p.instructions };
-            if (p.triggerKind) body.triggerKind = p.triggerKind;
-            if (p.cronExpression !== undefined) body.cronExpression = p.cronExpression;
-            if (p.timezone) body.timezone = p.timezone;
-            if (p.commandName) body.commandName = p.commandName;
-            if (p.commandHint) body.commandHint = p.commandHint;
-            result = withPendingApproval(await client.post("/routines", body));
-            break;
+      const client = getClient();
+      const needId = (): string => {
+        if (!p.routineId) throw new Error(`routineId is required for action '${p.action}'.`);
+        return p.routineId;
+      };
+      let result: unknown;
+      switch (p.action) {
+        case "list":
+          result = await client.get("/routines", { page: p.page, pageSize: p.pageSize });
+          break;
+        case "orgList":
+          result = await client.get("/routines/organization", { page: p.page, pageSize: p.pageSize });
+          break;
+        case "get":
+          result = withPendingApproval(await client.get(`/routines/${needId()}`));
+          break;
+        case "versions":
+          result = await client.get(`/routines/${needId()}/versions`, p.version !== undefined ? { version: p.version } : undefined);
+          break;
+        case "create": {
+          if (!p.name || !p.instructions) {
+            return { content: [{ type: "text" as const, text: "Error: name and instructions are required for action 'create'." }], isError: true };
           }
-          case "update": {
-            if (p.commandName !== undefined || p.commandHint !== undefined) {
-              return { content: [{ type: "text" as const, text: "Error: commandName and commandHint can only be set on create. Change them in the Elnora web app." }], isError: true };
-            }
-            const body: Record<string, unknown> = {};
-            if (p.name !== undefined) body.name = p.name;
-            if (p.instructions !== undefined) body.instructions = p.instructions;
-            if (p.cronExpression !== undefined) body.cronExpression = p.cronExpression;
-            if (p.timezone !== undefined) body.timezone = p.timezone;
-            if (p.status !== undefined) body.status = p.status;
-            result = withPendingApproval(await client.patch(`/routines/${needId()}`, body));
-            break;
-          }
-          case "delete":
-            await client.del(`/routines/${needId()}`);
-            result = { deleted: true, routineId: p.routineId };
-            break;
-          case "runNow":
-            result = await client.post(`/routines/${needId()}/run-now`, {});
-            break;
-          case "orgSetEnabled":
-            if (p.enabled === undefined) {
-              return { content: [{ type: "text" as const, text: "Error: enabled (boolean) is required for action 'orgSetEnabled'." }], isError: true };
-            }
-            await client.put("/routines/organization", { enabled: p.enabled });
-            result = { enabled: p.enabled };
-            break;
-          case "takeOver":
-            result = await client.post(`/routines/${needId()}/take-over`, {});
-            break;
+          const body: Record<string, unknown> = { name: p.name, instructions: p.instructions };
+          if (p.triggerKind) body.triggerKind = p.triggerKind;
+          if (p.cronExpression !== undefined) body.cronExpression = p.cronExpression;
+          if (p.timezone) body.timezone = p.timezone;
+          if (p.commandName) body.commandName = p.commandName;
+          if (p.commandHint) body.commandHint = p.commandHint;
+          result = withPendingApproval(await client.post("/routines", body));
+          break;
         }
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+        case "update": {
+          if (p.commandName !== undefined || p.commandHint !== undefined) {
+            return { content: [{ type: "text" as const, text: "Error: commandName and commandHint can only be set on create. Change them in the Elnora web app." }], isError: true };
+          }
+          const body: Record<string, unknown> = {};
+          if (p.name !== undefined) body.name = p.name;
+          if (p.instructions !== undefined) body.instructions = p.instructions;
+          if (p.cronExpression !== undefined) body.cronExpression = p.cronExpression;
+          if (p.timezone !== undefined) body.timezone = p.timezone;
+          if (p.status !== undefined) body.status = p.status;
+          result = withPendingApproval(await client.patch(`/routines/${needId()}`, body));
+          break;
+        }
+        case "delete":
+          await client.del(`/routines/${needId()}`);
+          result = { deleted: true, routineId: p.routineId };
+          break;
+        case "runNow":
+          result = await client.post(`/routines/${needId()}/run-now`, {});
+          break;
+        case "orgSetEnabled":
+          if (p.enabled === undefined) {
+            return { content: [{ type: "text" as const, text: "Error: enabled (boolean) is required for action 'orgSetEnabled'." }], isError: true };
+          }
+          await client.put("/routines/organization", { enabled: p.enabled });
+          result = { enabled: p.enabled };
+          break;
+        case "takeOver":
+          result = await client.post(`/routines/${needId()}/take-over`, {});
+          break;
       }
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 }

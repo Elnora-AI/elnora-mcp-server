@@ -71,98 +71,94 @@ export function registerFolderTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_folders_tree", getContext, async ({ rootFolderId, maxDepth }) => {
-      try {
-        const client = getClient();
-        client.stopOnRateLimit();
-        const MAX_NODES = 200;
-        const CONCURRENCY = 6;
+      const client = getClient();
+      client.stopOnRateLimit();
+      const MAX_NODES = 200;
+      const CONCURRENCY = 6;
 
-        type FolderNode = {
-          id: string;
-          name?: string;
-          kind?: string;
-          children?: FolderNode[];
-          childrenNotLoaded?: boolean;
-          truncated?: boolean;
-          error?: string;
-        };
+      type FolderNode = {
+        id: string;
+        name?: string;
+        kind?: string;
+        children?: FolderNode[];
+        childrenNotLoaded?: boolean;
+        truncated?: boolean;
+        error?: string;
+      };
 
-        let visited = 0;
-        let stopped = false;
-        let truncated = false;
-        let depthLimited = false;
-        let rateLimited = false;
+      let visited = 0;
+      let stopped = false;
+      let truncated = false;
+      let depthLimited = false;
+      let rateLimited = false;
 
-        const take = (folders: FolderNode[]): FolderNode[] => {
-          const kept = folders.slice(0, MAX_NODES - visited).map(({ id, name, kind }) => ({ id, name, kind }));
-          visited += kept.length;
-          if (kept.length < folders.length) truncated = true;
-          return kept;
-        };
+      const take = (folders: FolderNode[]): FolderNode[] => {
+        const kept = folders.slice(0, MAX_NODES - visited).map(({ id, name, kind }) => ({ id, name, kind }));
+        visited += kept.length;
+        if (kept.length < folders.length) truncated = true;
+        return kept;
+      };
 
-        const loadChildren = async (node: FolderNode): Promise<void> => {
-          try {
-            const children = (await client.get<FolderNode[]>(`/folders/${node.id}/children`)) || [];
-            const kept = take(children);
-            if (kept.length > 0) node.children = kept;
-            if (kept.length < children.length) {
-              if (kept.length > 0) node.truncated = true;
-              else node.childrenNotLoaded = true;
-            }
-          } catch (error) {
-            if (!axios.isAxiosError(error) || error.response?.status === 401 || node.id === rootFolderId) {
-              stopped = true;
-              throw error;
-            }
-            node.childrenNotLoaded = true;
-            if (isRateLimited(error)) rateLimited = true;
-            else node.error = handleApiError(error);
-            // Without an answer every further folder could take a full timeout.
-            if (rateLimited || !error.response) stopped = true;
+      const loadChildren = async (node: FolderNode): Promise<void> => {
+        try {
+          const children = (await client.get<FolderNode[]>(`/folders/${node.id}/children`)) || [];
+          const kept = take(children);
+          if (kept.length > 0) node.children = kept;
+          if (kept.length < children.length) {
+            if (kept.length > 0) node.truncated = true;
+            else node.childrenNotLoaded = true;
           }
-        };
-
-        // Level by level, so that one queue of CONCURRENCY calls serves the whole walk.
-        const walk = async (start: FolderNode[]): Promise<void> => {
-          let level = start;
-          for (let depth = 0; level.length > 0; depth++) {
-            if (depth >= maxDepth) {
-              for (const node of level) node.childrenNotLoaded = true;
-              depthLimited = true;
-              return;
-            }
-            const queue = [...level];
-            const worker = async () => {
-              for (let node = queue.shift(); node; node = queue.shift()) {
-                if (!stopped && visited < MAX_NODES) {
-                  await loadChildren(node);
-                } else {
-                  node.childrenNotLoaded = true;
-                  truncated = true;
-                }
-              }
-            };
-            await Promise.all(Array.from({ length: CONCURRENCY }, worker));
-            level = level.flatMap((node) => node.children ?? []);
+        } catch (error) {
+          if (!axios.isAxiosError(error) || error.response?.status === 401 || node.id === rootFolderId) {
+            stopped = true;
+            throw error;
           }
-        };
-
-        let tree: Record<string, unknown>;
-        if (rootFolderId) {
-          const details = await client.get<FolderNode>(`/folders/${rootFolderId}`);
-          const root: FolderNode = { id: rootFolderId };
-          await walk([root]);
-          tree = { ...details, children: root.children ?? [] };
-        } else {
-          const roots = take((await client.get<FolderNode[]>("/folders/roots")) || []);
-          await walk(roots);
-          tree = { roots };
+          node.childrenNotLoaded = true;
+          if (isRateLimited(error)) rateLimited = true;
+          else node.error = handleApiError(error);
+          // Without an answer every further folder could take a full timeout.
+          if (rateLimited || !error.response) stopped = true;
         }
-        const flags = { truncated: truncated || stopped, depthLimited, ...(rateLimited ? { rateLimited } : {}) };
-        return { content: [{ type: "text" as const, text: JSON.stringify({ ...tree, ...flags }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+      };
+
+      // Level by level, so that one queue of CONCURRENCY calls serves the whole walk.
+      const walk = async (start: FolderNode[]): Promise<void> => {
+        let level = start;
+        for (let depth = 0; level.length > 0; depth++) {
+          if (depth >= maxDepth) {
+            for (const node of level) node.childrenNotLoaded = true;
+            depthLimited = true;
+            return;
+          }
+          const queue = [...level];
+          const worker = async () => {
+            for (let node = queue.shift(); node; node = queue.shift()) {
+              if (!stopped && visited < MAX_NODES) {
+                await loadChildren(node);
+              } else {
+                node.childrenNotLoaded = true;
+                truncated = true;
+              }
+            }
+          };
+          await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+          level = level.flatMap((node) => node.children ?? []);
+        }
+      };
+
+      let tree: Record<string, unknown>;
+      if (rootFolderId) {
+        const details = await client.get<FolderNode>(`/folders/${rootFolderId}`);
+        const root: FolderNode = { id: rootFolderId };
+        await walk([root]);
+        tree = { ...details, children: root.children ?? [] };
+      } else {
+        const roots = take((await client.get<FolderNode[]>("/folders/roots")) || []);
+        await walk(roots);
+        tree = { roots };
       }
+      const flags = { truncated: truncated || stopped, depthLimited, ...(rateLimited ? { rateLimited } : {}) };
+      return { content: [{ type: "text" as const, text: JSON.stringify({ ...tree, ...flags }) }] };
     }),
   );
 
@@ -222,12 +218,8 @@ export function registerFolderTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_folders_fileCount", getContext, async ({ folderId }) => {
-      try {
-        const result = await getClient().get(`/folders/${folderId}/file-count`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get(`/folders/${folderId}/file-count`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -243,12 +235,8 @@ export function registerFolderTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_folders_archived", getContext, async ({ limit }) => {
-      try {
-        const result = await getClient().get("/folders/archived", { limit });
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get("/folders/archived", { limit });
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -342,12 +330,8 @@ export function registerFolderTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     withGuard("elnora_folders_copy", getContext, async ({ folderId, destinationFolderId }) => {
-      try {
-        const result = await getClient().post(`/folders/${folderId}/copy`, { destinationFolderId });
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().post(`/folders/${folderId}/copy`, { destinationFolderId });
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -363,12 +347,8 @@ export function registerFolderTools(
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_folders_archive", getContext, async ({ folderId }) => {
-      try {
-        await getClient().post(`/folders/${folderId}/archive`, {});
-        return { content: [{ type: "text" as const, text: JSON.stringify({ archived: true, folderId }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      await getClient().post(`/folders/${folderId}/archive`, {});
+      return { content: [{ type: "text" as const, text: JSON.stringify({ archived: true, folderId }) }] };
     }),
   );
 
@@ -384,12 +364,8 @@ export function registerFolderTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_folders_restore", getContext, async ({ folderId }) => {
-      try {
-        const result = await getClient().post(`/folders/${folderId}/restore`, {});
-        return { content: [{ type: "text" as const, text: JSON.stringify(result ?? { restored: true, folderId }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().post(`/folders/${folderId}/restore`, {});
+      return { content: [{ type: "text" as const, text: JSON.stringify(result ?? { restored: true, folderId }) }] };
     }),
   );
 
@@ -502,12 +478,8 @@ export function registerFolderTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_folders_access", getContext, async ({ folderId }) => {
-      try {
-        const result = await getClient().get(`/folders/${folderId}/access`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get(`/folders/${folderId}/access`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -523,12 +495,8 @@ export function registerFolderTools(
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_folders_breakInheritance", getContext, async ({ folderId }) => {
-      try {
-        const result = await getClient().post(`/folders/${folderId}/break-inheritance`, {});
-        return { content: [{ type: "text" as const, text: JSON.stringify(result ?? { inheritanceBroken: true, folderId }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().post(`/folders/${folderId}/break-inheritance`, {});
+      return { content: [{ type: "text" as const, text: JSON.stringify(result ?? { inheritanceBroken: true, folderId }) }] };
     }),
   );
 
@@ -545,12 +513,8 @@ export function registerFolderTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_folders_containedOverrides", getContext, async ({ folderId, narrowTo }) => {
-      try {
-        const result = await getClient().get(`/folders/${folderId}/contained-overrides`, narrowTo ? { narrowTo } : undefined);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get(`/folders/${folderId}/contained-overrides`, narrowTo ? { narrowTo } : undefined);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -568,14 +532,10 @@ export function registerFolderTools(
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_folders_narrowCascade", getContext, async ({ folderId, fileIds, narrowTo }) => {
-      try {
-        const body: Record<string, unknown> = { fileIds };
-        if (narrowTo) body.narrowTo = narrowTo;
-        const result = await getClient().post(`/folders/${folderId}/narrow-cascade`, body);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const body: Record<string, unknown> = { fileIds };
+      if (narrowTo) body.narrowTo = narrowTo;
+      const result = await getClient().post(`/folders/${folderId}/narrow-cascade`, body);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -588,12 +548,8 @@ export function registerFolderTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_folders_sharingDrift", getContext, async () => {
-      try {
-        const result = await getClient().get("/folders/sharing-drift");
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().get("/folders/sharing-drift");
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -616,18 +572,14 @@ export function registerFolderTools(
       if (isHazardFilename(fileName)) {
         return { content: [{ type: "text" as const, text: `Error: Blocked hazard extension '${extractExtension(fileName)}'.` }], isError: true };
       }
-      try {
-        const body: Record<string, unknown> = {
-          fileName,
-          fileSizeBytes,
-          contentType: contentType ?? guessMimeType(fileName),
-        };
-        if (taskId) body.taskId = taskId;
-        const result = await getClient().post<object>(`/folders/${folderId}/files/upload`, body);
-        return { content: [{ type: "text" as const, text: JSON.stringify({ ...result, contentType: body.contentType }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const body: Record<string, unknown> = {
+        fileName,
+        fileSizeBytes,
+        contentType: contentType ?? guessMimeType(fileName),
+      };
+      if (taskId) body.taskId = taskId;
+      const result = await getClient().post<object>(`/folders/${folderId}/files/upload`, body);
+      return { content: [{ type: "text" as const, text: JSON.stringify({ ...result, contentType: body.contentType }) }] };
     }),
   );
 
@@ -654,19 +606,15 @@ export function registerFolderTools(
           return { content: [{ type: "text" as const, text: `Error: File '${item.fileName}' has blocked hazard extension.` }], isError: true };
         }
       }
-      try {
-        const prepared = items.map((i) => ({
-          fileName: i.fileName,
-          fileSizeBytes: i.fileSizeBytes,
-          contentType: i.contentType ?? guessMimeType(i.fileName),
-          ...(i.taskId ? { taskId: i.taskId } : {}),
-        }));
-        const result = await getClient().post<{ items: BatchUploadItem[] }>(`/folders/${folderId}/files/upload/batch`, { items: prepared });
-        const started = result.items.map((item, i) => withContentType(item, prepared[i].contentType));
-        return { content: [{ type: "text" as const, text: JSON.stringify({ ...result, items: started }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const prepared = items.map((i) => ({
+        fileName: i.fileName,
+        fileSizeBytes: i.fileSizeBytes,
+        contentType: i.contentType ?? guessMimeType(i.fileName),
+        ...(i.taskId ? { taskId: i.taskId } : {}),
+      }));
+      const result = await getClient().post<{ items: BatchUploadItem[] }>(`/folders/${folderId}/files/upload/batch`, { items: prepared });
+      const started = result.items.map((item, i) => withContentType(item, prepared[i].contentType));
+      return { content: [{ type: "text" as const, text: JSON.stringify({ ...result, items: started }) }] };
     }),
   );
 
@@ -679,12 +627,8 @@ export function registerFolderTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_folders_ensureDrafts", getContext, async () => {
-      try {
-        const result = await getClient().post("/folders/drafts-user", {});
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().post("/folders/drafts-user", {});
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -700,12 +644,8 @@ export function registerFolderTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_folders_ensureKb", getContext, async ({ displayName }) => {
-      try {
-        const result = await getClient().post("/folders/ensure-user-kb-folder", displayName ? { displayName } : {});
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().post("/folders/ensure-user-kb-folder", displayName ? { displayName } : {});
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 
@@ -721,12 +661,8 @@ export function registerFolderTools(
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_folders_ensureTaskUploads", getContext, async ({ taskId }) => {
-      try {
-        const result = await getClient().post(`/folders/uploads-task/${taskId}`, {});
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const result = await getClient().post(`/folders/uploads-task/${taskId}`, {});
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 }

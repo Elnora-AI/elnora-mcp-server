@@ -2,7 +2,6 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
-import { handleApiError } from "../services/error-handler.js";
 import { actionsOf } from "./scope-guard.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
@@ -29,13 +28,9 @@ export function registerSecretTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_secrets", getContext, async ({ action }) => {
-      try {
-        const path = action === "listOrg" ? "/org-secrets" : "/org-secrets/mine";
-        const result = await getClient().get(path);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
+      const path = action === "listOrg" ? "/org-secrets" : "/org-secrets/mine";
+      const result = await getClient().get(path);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     }),
   );
 }
