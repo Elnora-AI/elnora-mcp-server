@@ -18,6 +18,20 @@ import {
 const MAX_INLINE_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB inline over MCP JSON-RPC
 const MAX_INLINE_DOWNLOAD_BYTES = 5 * 1024 * 1024; // 5 MB inline return cap
 
+const RUN_LANGUAGE_MAP: Record<string, string> = {
+  python: "Python",
+  py: "Python",
+  r: "R",
+  bash: "Shell",
+  sh: "Shell",
+  shell: "Shell",
+};
+
+function normalizeRunLanguage(language: string): string {
+  const trimmed = language.trim();
+  return RUN_LANGUAGE_MAP[trimmed.toLowerCase()] ?? trimmed;
+}
+
 /**
  * File tools — full platform parity across all 449 catalogued formats (+ default-accept opaque binaries),
  * binary-safe downloads/uploads, edits, office-text, extraction status/retry, file run, sharing, and access.
@@ -55,7 +69,7 @@ export function registerFileTools(
     "elnora_files_list",
     {
       title: "elnora_files_list",
-      description: "List accessible workspace files with optional name substring, folder filter, and pagination (ELN-2513).",
+      description: "List accessible workspace files with optional name substring, folder filter, and pagination.",
       inputSchema: {
         q: z.string().max(255).optional().describe("Case-insensitive filename substring filter"),
         folderId: z.string().uuid().optional().describe("Filter to files placed directly in this folder UUID"),
@@ -330,7 +344,7 @@ export function registerFileTools(
     "elnora_files_confirmUpload",
     {
       title: "elnora_files_confirmUpload",
-      description: "Confirm a completed presigned file upload (passes required ?versionId= query parameter, ELN-2809).",
+      description: "Confirm a completed presigned file upload (passes required ?versionId= query parameter).",
       inputSchema: {
         fileId: z.string().uuid().describe("File UUID from upload initiation"),
         versionId: z.string().uuid().describe("Version UUID from upload initiation"),
@@ -352,7 +366,7 @@ export function registerFileTools(
     "elnora_files_download",
     {
       title: "elnora_files_download",
-      description: "Binary-safe download of any file format (ELN-2494). Returns UTF-8 text for text formats or base64 + SHA-256 + contentType for binary files (PDF/DOCX/PNG/XLSX/H5AD/etc.).",
+      description: "Binary-safe download of any file format. Returns UTF-8 text for text formats or base64 + SHA-256 + contentType for binary files (PDF/DOCX/PNG/XLSX/H5AD/etc.).",
       inputSchema: {
         fileId: z.string().uuid().describe("File UUID"),
         encoding: z.enum(["auto", "utf8", "base64"]).default("auto").describe("Output encoding: auto (UTF-8 for text, base64 for binary), utf8, or base64"),
@@ -738,7 +752,7 @@ export function registerFileTools(
     "elnora_files_workingCopy",
     {
       title: "elnora_files_workingCopy",
-      description: "Create a task-scoped working copy of a file (passes taskId as query parameter, ELN-2227/ELN-6299).",
+      description: "Create a task-scoped working copy of a file (passes taskId as query parameter).",
       inputSchema: {
         fileId: z.string().uuid().describe("File UUID"),
         taskId: z.string().uuid().describe("Associated task UUID"),
@@ -1008,7 +1022,7 @@ export function registerFileTools(
       inputSchema: {
         fileId: z.string().uuid().describe("Code file UUID"),
         taskId: z.string().uuid().describe("Task UUID providing the sandbox"),
-        language: z.string().min(1).max(64).describe("Runtime language (e.g. python, r, bash)"),
+        language: z.string().min(1).max(64).describe("Script language (Python, R, or Shell)"),
         versionId: z.string().uuid().optional().describe("Optional specific file version UUID (defaults to head)"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
@@ -1016,7 +1030,7 @@ export function registerFileTools(
     },
     withGuard("elnora_files_run", getContext, async ({ fileId, taskId, language, versionId }) => {
       try {
-        const body: Record<string, unknown> = { taskId, language };
+        const body: Record<string, unknown> = { taskId, language: normalizeRunLanguage(language) };
         if (versionId) body.versionId = versionId;
         const result = await getClient().post(`/files/${fileId}/run`, body);
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };

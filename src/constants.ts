@@ -14,7 +14,7 @@ export const CLIENT_SECRET_TTL_SECONDS = 90 * 24 * 3600; // 90 days
 
 /**
  * Canonical platform OAuth & API-key scopes (1:1 aligned with ApiKeyScopePolicy.OAuthSupported
- * on elnora-platform). Zero phantom scopes (fixes sfind-9ac2690c).
+ * on elnora-platform).
  */
 export const SUPPORTED_SCOPES = [
   "tasks:read",
@@ -105,7 +105,7 @@ export const SCOPE_DESCRIPTIONS: Record<string, string> = {
   "design:write": "Update organization design profile and logo",
   "secrets:read": "View secret metadata inventory (never secret values)",
   "orgs:read": "View your organization, members, invitations, billing status, and SSO status",
-  "orgs:write": "Manage organization settings, members, and invitations",
+  "orgs:write": "Manage organization settings (member and invitation changes stay browser-only)",
   "orgs:export": "Request and download full organization data exports",
   "audit:read": "View your organization audit log",
   "api-keys:read": "View API key metadata and creation policy (creating/revoking keys stays browser-only)",

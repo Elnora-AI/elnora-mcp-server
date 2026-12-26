@@ -15,21 +15,21 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   // Tasks (includes messaging, runtime controls, provenance, work record)
   elnora_tasks_list: ["tasks:read"],
   elnora_tasks_get: ["tasks:read"],
-  elnora_tasks_create: ["tasks:write"], // + messages:write dynamically when `message` is provided (ELN-6471)
+  elnora_tasks_create: ["tasks:write"], // + messages:write dynamically when `message` is provided
   elnora_tasks_send: ["messages:write"],
   elnora_tasks_messages: ["messages:read"],
   elnora_tasks_update: ["tasks:write"],
   elnora_tasks_archive: ["tasks:write"],
   elnora_tasks_unarchive: ["tasks:write"],
   elnora_tasks_attachments: ["tasks:read"],
-  elnora_tasks_attachmentContent: ["tasks:read", "files:read"], // ELN-6547
-  elnora_tasks_deleteAttachment: ["tasks:write"],
+  elnora_tasks_attachmentContent: ["tasks:read", "files:read"],
+  elnora_tasks_deleteAttachment: ["tasks:write", "files:write"],
   elnora_tasks_withdrawQueued: ["tasks:write"],
   elnora_tasks_modelCalls: ["tasks:read"],
   elnora_tasks_usage: ["tasks:read"],
   elnora_tasks_workRecord: ["tasks:read"],
   elnora_tasks_cancel: ["tasks:write"],
-  elnora_tasks_agents: ["tasks:read"],
+  elnora_tasks_agents: ["tasks:read", "messages:read"],
   elnora_tasks_stopAgents: ["tasks:write"],
   elnora_tasks_jobs: ["tasks:read"],
   elnora_tasks_cancelJobs: ["tasks:write"],
@@ -109,7 +109,7 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   elnora_review_approve: ["files:write"],
   elnora_review_reject: ["files:write"],
 
-  // Search (ELN-6486 exact scope separation — task search inspects messages)
+  // Search (task search also inspects messages, so it requires messages:read)
   elnora_search_tasks: ["tasks:read", "messages:read"],
   elnora_search_files: ["files:read"],
   elnora_search_all: ["tasks:read", "files:read", "messages:read"],
@@ -122,22 +122,16 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   elnora_library_renameFolder: ["files:write"],
   elnora_library_deleteFolder: ["files:write"],
 
-  // Orgs (SystemAdmin-only create/delete/listAll/setStripe removed; bound to active org)
-  elnora_orgs_list: [], // Any non-pairing credential; backend filters to caller's active org (ELN-6483)
+  // Orgs (SystemAdmin-only routes and membership/invitation mutations require an interactive browser session; bound to active org)
+  elnora_orgs_list: [], // Any non-pairing credential; backend filters to caller's active org
   elnora_orgs_get: ["orgs:read"],
   elnora_orgs_update: ["orgs:write"],
   elnora_orgs_members: ["orgs:read"],
   elnora_orgs_directory: ["orgs:read"],
-  elnora_orgs_updateRole: ["orgs:write"],
-  elnora_orgs_removeMember: ["orgs:write"],
   elnora_orgs_billing: ["orgs:read"],
   elnora_orgs_setDefault: ["orgs:write"],
-  elnora_orgs_invite: ["orgs:write"],
   elnora_orgs_invitations: ["orgs:read"],
-  elnora_orgs_cancelInvite: ["orgs:write"],
-  elnora_orgs_resendInvite: ["orgs:write"],
   elnora_orgs_invitationInfo: [],
-  elnora_orgs_acceptInvite: ["orgs:write"],
   elnora_orgs_files: ["files:read"],
   elnora_orgs_setAutotidy: ["orgs:write"],
   elnora_orgs_sso: ["orgs:read"],
@@ -149,7 +143,7 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   elnora_account_agreements: ["account:read"],
   elnora_account_acceptTerms: ["account:write"],
 
-  // API Keys (read-only; create/revoke/setPolicy are InteractiveUserOnly per ELN-6467)
+  // API Keys (read-only; create/revoke/setPolicy require an interactive user session)
   "elnora_api-keys_list": ["api-keys:read"],
   "elnora_api-keys_getPolicy": ["api-keys:read"],
 
@@ -346,13 +340,13 @@ export function getRequiredScopesForCall(
     return [...actionMap[action]];
   }
 
-  // ELN-6471: creating a task with an initial message also dispatches a message.
+  // Creating a task with an initial message also dispatches a message.
   if (toolName === "elnora_tasks_create" && typeof params?.message === "string" && params.message.trim().length > 0) {
     return [...base, "messages:write"];
   }
   // Omitting agentId queries GET /tasks/{id}/agents before stopping active subagents.
   if (toolName === "elnora_tasks_stopAgents" && !params?.agentId) {
-    return [...base, "tasks:read"];
+    return [...base, "tasks:read", "messages:read"];
   }
 
   return [...base];

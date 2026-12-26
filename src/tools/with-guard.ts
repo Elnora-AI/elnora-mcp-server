@@ -50,7 +50,7 @@ export function withGuard<T extends Record<string, unknown>>(
     const ctx = getContext();
     const start = Date.now();
 
-    // Scope enforcement (supports per-action scopes and conditional ELN-6471 scopes)
+    // Scope enforcement (supports per-action and conditional parameter scopes)
     const missing = isPublic ? [] : checkToolScopes(toolName, ctx.scopes, params);
     if (missing.length > 0) {
       logToolInvocation(toolName, params, ctx.clientId, { success: false, durationMs: Date.now() - start });

@@ -3,7 +3,7 @@ import { createElnoraServer, RequestContext } from "../../src/server.js";
 import { ALL_SCOPES } from "../../src/constants.js";
 import type { ElnoraApiClient } from "../../src/services/elnora-api-client.js";
 
-// Retired ELN-880/881 project tools are fully removed to eliminate token bloat and dead surfaces.
+// Retired project tools are fully removed to eliminate token bloat and dead surfaces.
 
 function makeServerWithSpyClient() {
   const client = {

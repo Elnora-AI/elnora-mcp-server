@@ -52,7 +52,6 @@ export function registerConnectionTools(
         secretId: z.string().max(128).optional().describe("Saved secret ID reference (never a raw secret value)"),
         enabled: z.boolean().optional().describe("Enable/disable flag (create/setEnabled)"),
         connect: z.boolean().optional().describe("Probe immediately on create"),
-        partnerId: z.string().max(80).optional().describe("Reviewed partner ID if connecting a catalog partner"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -130,7 +129,6 @@ export function registerConnectionTools(
                 ...(p.allowedTools ? { allowedTools: p.allowedTools } : {}),
                 ...(p.enabled !== undefined ? { enabled: p.enabled } : {}),
                 ...(p.connect !== undefined ? { connect: p.connect } : {}),
-                ...(p.partnerId ? { provider: p.partnerId } : {}),
               },
               { params: { scope: p.scope === "all" ? "user" : p.scope } },
             );

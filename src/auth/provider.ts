@@ -530,7 +530,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     }
 
     // The platform has consumed the old platform refresh token, so atomically update the current
-    // grant ONLY if it still exists (SET XX) — never resurrect a grant revoked during refresh (ELN-6487).
+    // grant ONLY if it still exists (SET XX) — never resurrect a grant revoked during refresh.
     const updated = await this.store.updateTokenRecordIfExists(
       accessTokenKey,
       { ...record, platformToken: renewal.accessToken, platformRefreshToken: renewal.refreshToken },
@@ -797,7 +797,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
         throw new ServerError("Platform token refresh unavailable, please retry");
       }
       if (renewal.kind === "renewed") {
-        // ELN-6487: Ensure revocation did not win the race while platform refresh was in flight.
+        // Ensure revocation did not win the race while platform refresh was in flight.
         if (record.refreshToken && !(await this.grantStillCurrent(token, record.refreshToken))) {
           await Promise.allSettled([
             this.store.deleteTokenRecord(token),

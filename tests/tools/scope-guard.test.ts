@@ -32,6 +32,24 @@ describe("checkToolScopes", () => {
     expect(noneMissing).toEqual([]);
   });
 
+  it("requires both tasks:read and messages:read for elnora_tasks_agents", () => {
+    expect(checkToolScopes("elnora_tasks_agents", ["tasks:read"])).toEqual(["messages:read"]);
+    expect(checkToolScopes("elnora_tasks_agents", ["messages:read"])).toEqual(["tasks:read"]);
+    expect(checkToolScopes("elnora_tasks_agents", ["tasks:read", "messages:read"])).toEqual([]);
+  });
+
+  it("requires tasks:read and messages:read when elnora_tasks_stopAgents omits agentId", () => {
+    expect(checkToolScopes("elnora_tasks_stopAgents", ["tasks:write"], { agentId: "sub-1" })).toEqual([]);
+    expect(checkToolScopes("elnora_tasks_stopAgents", ["tasks:write"], {})).toEqual(["tasks:read", "messages:read"]);
+    expect(checkToolScopes("elnora_tasks_stopAgents", ["tasks:write", "tasks:read", "messages:read"], {})).toEqual([]);
+  });
+
+  it("requires both tasks:write and files:write for elnora_tasks_deleteAttachment", () => {
+    expect(checkToolScopes("elnora_tasks_deleteAttachment", ["tasks:write"])).toEqual(["files:write"]);
+    expect(checkToolScopes("elnora_tasks_deleteAttachment", ["files:write"])).toEqual(["tasks:write"]);
+    expect(checkToolScopes("elnora_tasks_deleteAttachment", ["tasks:write", "files:write"])).toEqual([]);
+  });
+
   it("has entries for at least 80 tools", () => {
     const toolCount = Object.keys(TOOL_SCOPES).length;
     expect(toolCount).toBeGreaterThanOrEqual(80);

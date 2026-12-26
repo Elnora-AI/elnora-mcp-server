@@ -7,7 +7,7 @@ import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
 /**
  * API Key inspection tools (read-only).
- * Key creation, revocation, and policy changes are InteractiveUserOnly (ELN-6467)
+ * Key creation, revocation, and policy changes require an interactive user session
  * so compromised machine credentials can never mint or alter keys.
  */
 export function registerApiKeyTools(

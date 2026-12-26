@@ -257,7 +257,7 @@ export function registerTaskTools(
     "elnora_tasks_attachments",
     {
       title: "elnora_tasks_attachments",
-      description: "List files attached to or referenced by a task (merges legacy attachments and KB file references, ELN-1731).",
+      description: "List files attached to or referenced by a task (merges legacy attachments and KB file references).",
       inputSchema: {
         taskId: z.string().uuid().describe("Task UUID"),
         ...OUTPUT_OPTIONS_SCHEMA,
@@ -300,7 +300,7 @@ export function registerTaskTools(
     "elnora_tasks_deleteAttachment",
     {
       title: "elnora_tasks_deleteAttachment",
-      description: "Remove an attachment from a task.",
+      description: "Remove an attachment from a task (requires tasks:write and files:write).",
       inputSchema: {
         taskId: z.string().uuid().describe("Task UUID"),
         attachmentId: z.string().uuid().describe("Attachment UUID"),
@@ -415,7 +415,7 @@ export function registerTaskTools(
     "elnora_tasks_agents",
     {
       title: "elnora_tasks_agents",
-      description: "List active or recent subagents running inside a task.",
+      description: "List active or recent subagents running inside a task (requires tasks:read and messages:read).",
       inputSchema: {
         taskId: z.string().uuid().describe("Task UUID"),
         ...OUTPUT_OPTIONS_SCHEMA,

@@ -1022,7 +1022,7 @@ export function extensionOf(fileName: string | null | undefined): string {
 	return dot > 0 ? lower.slice(dot) : "";
 }
 
-/** Mirror SupportedFileFormats.IsRejected (including ELN-4925 trailing dot/space strip). */
+/** Mirror SupportedFileFormats.IsRejected (including trailing dot/space strip). */
 export function isRejectedFormat(fileName: string | null | undefined): { rejected: boolean; reason?: string } {
 	const name = fileName ? baseName(fileName) : "";
 	if (!name || name === "." || name === "..") {

@@ -4,7 +4,7 @@ import { handleApiError } from "../../src/services/error-handler.js";
 
 function makeAxiosError(
   status: number,
-  data?: Record<string, unknown>,
+  data?: unknown,
 ): AxiosError {
   const headers = new AxiosHeaders();
   const error = new AxiosError("Request failed", undefined, undefined, undefined, {
@@ -59,6 +59,74 @@ describe("handleApiError", () => {
       makeAxiosError(400, { messages: ["field required", "invalid format"] }),
     );
     expect(result).toContain("field required, invalid format");
+  });
+
+  it("extracts message, detail, and error fields on 422 responses", () => {
+    const fromMessage = handleApiError(
+      makeAxiosError(422, { message: "Run works for Python, R, Shell files." }),
+    );
+    expect(fromMessage).toBe("Error: Unprocessable request (422). Run works for Python, R, Shell files.");
+
+    const fromDetail = handleApiError(
+      makeAxiosError(422, { detail: "Unsupported script language." }),
+    );
+    expect(fromDetail).toBe("Error: Unprocessable request (422). Unsupported script language.");
+
+    const fromError = handleApiError(
+      makeAxiosError(422, { error: "not_runnable" }),
+    );
+    expect(fromError).toBe("Error: Unprocessable request (422). not_runnable");
+
+    const fromEmpty = handleApiError(makeAxiosError(422));
+    expect(fromEmpty).toBe("Error: Unprocessable request (422). Check your parameters.");
+  });
+
+  it("includes policy/scope reason on 403 when present and keeps default when empty", () => {
+    const withReason = handleApiError(
+      makeAxiosError(403, { message: "Organization policy blocks this model." }),
+    );
+    expect(withReason).toBe("Error: Permission denied. Organization policy blocks this model.");
+
+    const withoutReason = handleApiError(makeAxiosError(403));
+    expect(withoutReason).toBe("Error: Permission denied. You don't have access to this resource.");
+  });
+
+  it("includes conflict details on 409 and caps plain-string error bodies", () => {
+    const conflict = handleApiError(
+      makeAxiosError(409, { message: "A sandbox run is already in progress." }),
+    );
+    expect(conflict).toBe("Error: Conflict. A sandbox run is already in progress.");
+
+    const longBody = "  " + "x".repeat(500) + "  ";
+    const fromString = handleApiError(makeAxiosError(502, longBody));
+    expect(fromString).toMatch(/^Error: API request failed \(502\)\. x+\.\.\.$/);
+    const detailPart = fromString.replace("Error: API request failed (502). ", "");
+    expect(detailPart.length).toBeLessThanOrEqual(400);
+  });
+
+  it("never alters generic 401 and 429 guidance even when body includes details", () => {
+    const r401 = handleApiError(makeAxiosError(401, { message: "internal token error" }));
+    expect(r401).toBe("Error: Authentication failed. Your token may have expired — re-authenticate.");
+
+    const r429 = handleApiError(makeAxiosError(429, { message: "quota bucket X" }));
+    expect(r429).toBe("Error: Rate limit exceeded. Please wait before making more requests.");
+  });
+
+  it("scrubs credentials from extracted error details", () => {
+    const leakedKey = "elnora_live_secretTokenValue1234567890";
+    const leakedBearer = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig";
+    const r422 = handleApiError(
+      makeAxiosError(422, { message: `Rejected key ${leakedKey} and ${leakedBearer}` }),
+    );
+    expect(r422).not.toContain(leakedKey);
+    expect(r422).not.toContain("eyJhbGci");
+    expect(r422).toContain("[REDACTED]");
+
+    const r403 = handleApiError(
+      makeAxiosError(403, { detail: `Denied for ${leakedKey}` }),
+    );
+    expect(r403).not.toContain(leakedKey);
+    expect(r403).toContain("[REDACTED]");
   });
 
   it("returns timeout message for ECONNABORTED", () => {

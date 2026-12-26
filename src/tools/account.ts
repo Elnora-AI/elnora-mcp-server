@@ -8,7 +8,7 @@ import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
 /**
  * Identity & Account tools — SystemAdmin-only routes and account deletion are excluded
- * (DeleteMyAccount is InteractiveUserOnly per ELN-6447/ELN-6577).
+ * (account deletion requires an interactive user session).
  */
 export function registerAccountTools(
   server: McpServer,
@@ -19,7 +19,7 @@ export function registerAccountTools(
     "elnora_whoami",
     {
       title: "elnora_whoami",
-      description: "Inspect the active credential's identity: user ID, email, bound organization, role, auth type, and granted scopes (ELN-2810).",
+      description: "Inspect the active credential's identity: user ID, email, bound organization, role, auth type, and granted scopes.",
       inputSchema: { ...OUTPUT_OPTIONS_SCHEMA },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },

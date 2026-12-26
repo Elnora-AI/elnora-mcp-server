@@ -28,27 +28,74 @@ function scrubCredentials(message: string): string {
   return scrubbed;
 }
 
+const MAX_ERROR_DETAIL_CHARS = 400;
+
+/**
+ * Extract a client-facing error detail from common backend response shapes
+ * (`messages[]`, `message`, `detail`, `error`, or plain-string bodies), scrubbed of
+ * credentials and bounded in length.
+ */
+function extractErrorDetail(data: unknown): string {
+  let raw = "";
+  if (typeof data === "string") {
+    raw = data.trim();
+  } else if (data !== null && typeof data === "object") {
+    const obj = data as Record<string, unknown>;
+    if (Array.isArray(obj.messages)) {
+      raw = obj.messages
+        .filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+        .map((m) => m.trim())
+        .join(", ");
+    }
+    if (!raw && typeof obj.message === "string" && obj.message.trim().length > 0) {
+      raw = obj.message.trim();
+    }
+    if (!raw && typeof obj.detail === "string" && obj.detail.trim().length > 0) {
+      raw = obj.detail.trim();
+    }
+    if (!raw && typeof obj.error === "string" && obj.error.trim().length > 0) {
+      raw = obj.error.trim();
+    }
+  }
+  if (!raw) return "";
+  const scrubbed = scrubCredentials(raw);
+  if (scrubbed.length > MAX_ERROR_DETAIL_CHARS) {
+    return `${scrubbed.slice(0, MAX_ERROR_DETAIL_CHARS - 3)}...`;
+  }
+  return scrubbed;
+}
+
 export function handleApiError(error: unknown): string {
   if (axios.isAxiosError(error)) {
     if (error.response) {
       const status = error.response.status;
-      const data = error.response.data as { messages?: string[] } | undefined;
-      const rawMessages = data?.messages?.join(", ") || "";
-      const messages = scrubCredentials(rawMessages);
+      const detail = extractErrorDetail(error.response.data);
 
       switch (status) {
         case 400:
-          return `Error: Invalid request. ${messages || "Check your parameters."}`;
+          return `Error: Invalid request. ${detail || "Check your parameters."}`;
         case 401:
           return "Error: Authentication failed. Your token may have expired — re-authenticate.";
         case 403:
-          return "Error: Permission denied. You don't have access to this resource.";
+          return detail
+            ? `Error: Permission denied. ${detail}`
+            : "Error: Permission denied. You don't have access to this resource.";
         case 404:
-          return `Error: Resource not found. ${messages || "Check the ID is correct."}`;
+          return `Error: Resource not found. ${detail || "Check the ID is correct."}`;
+        case 409:
+          return detail
+            ? `Error: Conflict. ${detail}`
+            : "Error: Conflict. The resource state prevented this operation.";
+        case 422:
+          return detail
+            ? `Error: Unprocessable request (422). ${detail}`
+            : "Error: Unprocessable request (422). Check your parameters.";
         case 429:
           return "Error: Rate limit exceeded. Please wait before making more requests.";
         default:
-          return `Error: API request failed (${status}). ${messages}`;
+          return detail
+            ? `Error: API request failed (${status}). ${detail}`
+            : `Error: API request failed (${status}).`;
       }
     } else if (error.code === "ECONNABORTED") {
       return "Error: Request timed out. The operation may still be in progress.";
