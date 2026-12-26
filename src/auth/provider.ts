@@ -58,6 +58,12 @@ function safeErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "Unknown error";
 }
 
+/** The store failed during a sign-in, which says nothing about the sign-in: the same request can work later. */
+function signInStoreUnavailable(error: unknown): never {
+  logAuthEvent("sign_in_store_unavailable", "unknown", { error: safeErrorMessage(error) });
+  throw new TemporarilyUnavailableError("Sign-in unavailable, please retry");
+}
+
 /** Result of renewing the platform token pair with the platform refresh token. */
 type PlatformRenewal =
   | { kind: "renewed"; accessToken: string; refreshToken?: string; expiresIn?: number }
@@ -773,7 +779,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     platformState: string,
     browserBinding?: string | null,
   ): Promise<string> {
-    const session = await this.store.getSession(mcpCode);
+    const session = await this.store.getSession(mcpCode).catch(signInStoreUnavailable);
     if (!session) {
       throw new Error("Invalid or expired MCP authorization code");
     }
@@ -853,7 +859,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     }
 
     // All validations passed — bind the platform code to the session (single mutation, performed last).
-    await this.store.updateSession(mcpCode, { platformCode });
+    await this.store.updateSession(mcpCode, { platformCode }).catch(signInStoreUnavailable);
 
     logAuthEvent("platform_callback_completed", session.clientId);
 

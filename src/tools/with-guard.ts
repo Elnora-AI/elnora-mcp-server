@@ -101,9 +101,11 @@ function insufficientScope(missing: readonly string[]) {
 
 /** Log and answer a call of a tool that the scopes of the connection hide from its tool list. */
 export function refuseHiddenTool(toolName: string, params: Record<string, unknown>, ctx: RequestContext) {
-  logToolInvocation(toolName, params, ctx.clientId, { success: false, durationMs: 0 });
+  // Nothing has checked these arguments against the tool's schema, so they stay out of the log.
+  logToolInvocation(toolName, {}, ctx.clientId, { success: false, durationMs: 0 });
   const knownCall = getRequiredScopesForCall(toolName, params) !== undefined;
-  return insufficientScope(knownCall ? checkToolScopes(toolName, ctx.scopes, params) : TOOL_SCOPES[toolName]);
+  const missing = checkToolScopes(toolName, ctx.scopes, params);
+  return insufficientScope(knownCall ? missing : (TOOL_SCOPES[toolName] ?? missing));
 }
 
 /**

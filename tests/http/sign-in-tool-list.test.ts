@@ -187,6 +187,18 @@ describe("POST /mcp tools/call", () => {
     expect(platformPost).not.toHaveBeenCalled();
   });
 
+  it("the log line of a scope-hidden tool leaves out the arguments, which nothing has checked", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await rpc({ Authorization: `Bearer ${await seedSignInToken(["tasks:read"])}` }, "tools/call", {
+      name: "elnora_audit_list",
+      arguments: { orgId: "not-a-uuid", unknownKey: 1 },
+    });
+
+    const line = log.mock.calls.flat().map(String).find((entry) => entry.includes('"elnora_audit_list"'));
+    expect(JSON.parse(line!).params).toEqual({});
+  });
+
   it.each([
     ["elnora_routines", { action: "delete" }, /does not have routines:write\./],
     ["elnora_routines", {}, /does not have routines:/],

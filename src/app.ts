@@ -1,6 +1,7 @@
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
+import { TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import crypto from "node:crypto";
@@ -112,7 +113,7 @@ export function createApp(
   const mcpServerUrl = new URL(`${config.publicUrl}/mcp`);
 
   // The SDK sends every OAuth error but server_error as a 400, which reads as final. This one means "retry".
-  app.use(["/authorize", "/token", "/revoke"], (_req, res, next) => {
+  app.use(["/authorize", "/token", "/revoke", "/oauth/callback"], (_req, res, next) => {
     const json = res.json.bind(res);
     res.json = (body) => {
       if (body?.error === "temporarily_unavailable") res.status(503).setHeader("Retry-After", "5");
@@ -171,6 +172,10 @@ export function createApp(
       res.redirect(redirectUrl);
     } catch (err) {
       logAuthEvent("platform_callback_failed", "unknown", { error: String(err) });
+      if (err instanceof TemporarilyUnavailableError) {
+        res.json(err.toResponseObject());
+        return;
+      }
       res.status(400).json({
         error: "invalid_grant",
         error_description: "Authorization callback failed",

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { withGuard } from "../../src/tools/with-guard.js";
+import { refuseHiddenTool, withGuard } from "../../src/tools/with-guard.js";
 import type { RequestContext } from "../../src/server.js";
 import type { ElnoraApiClient } from "../../src/services/elnora-api-client.js";
 
@@ -45,6 +45,13 @@ describe("withGuard", () => {
         "Hosted (web) connectors are read-only: use an API key or a local client. " +
         "Otherwise sign in again and allow it.",
     );
+  });
+
+  it("refuses a hidden tool that has no scope entry", () => {
+    const result = refuseHiddenTool("elnora_unlisted", {}, makeContext([]));
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("tool_not_registered:elnora_unlisted");
   });
 
   it("blocks unknown tools (deny-by-default)", async () => {
