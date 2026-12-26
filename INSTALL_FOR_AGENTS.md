@@ -74,8 +74,8 @@ There are two ways to authenticate, both first-class:
   Elnora dashboard, has the scopes chosen there, and starts with
   `elnora_live_`.
 
-Member, invitation, and API-key changes are made in the Elnora web app, not
-through this server.
+Member, invitation, billing, and API-key changes are made in the Elnora web
+app, not through this server.
 
 Choose deliberately and tell the user which you picked and why:
 

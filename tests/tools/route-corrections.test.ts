@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import { AxiosError, AxiosHeaders } from "axios";
 import { createElnoraServer, RequestContext } from "../../src/server.js";
 import { ALL_SCOPES } from "../../src/constants.js";
 import { TOOL_SCOPES } from "../../src/tools/scope-guard.js";
@@ -8,6 +9,7 @@ function makeServerWithSpyClient() {
   const client = {
     get: vi.fn().mockResolvedValue({}),
     getWithHeaders: vi.fn().mockResolvedValue({ data: [], headers: {} }),
+    sendMessage: vi.fn().mockResolvedValue({}),
     post: vi.fn().mockResolvedValue({}),
     put: vi.fn().mockResolvedValue({}),
     patch: vi.fn().mockResolvedValue({}),
@@ -15,7 +17,9 @@ function makeServerWithSpyClient() {
   } as unknown as ElnoraApiClient;
   const ctx: RequestContext = { client, clientId: "test", scopes: ALL_SCOPES };
   const server = createElnoraServer(() => ctx);
-  const tools = (server as unknown as { _registeredTools: Record<string, { handler: (args: unknown, extra: unknown) => unknown }> })._registeredTools;
+  const tools = (server as unknown as {
+    _registeredTools: Record<string, { description?: string; handler: (args: unknown, extra: unknown) => Promise<{ content: { text: string }[]; isError?: boolean }> }>;
+  })._registeredTools;
   const invoke = (name: string, args: Record<string, unknown>) => tools[name].handler(args, {});
   return { client, invoke, tools };
 }
@@ -153,5 +157,84 @@ describe("route corrections & security removals", () => {
     for (const name of retained) {
       expect(tools[name], `${name} must remain registered`).toBeDefined();
     }
+  });
+
+  it("elnora_files_list preserves empty items: [] on empty /folders/files envelope under default compaction", async () => {
+    const { client, invoke } = makeServerWithSpyClient();
+    vi.mocked(client.getWithHeaders).mockResolvedValueOnce({
+      data: [],
+      headers: { "x-total-count": "0", "x-truncated": "false" },
+    });
+    const res = await invoke("elnora_files_list", { page: 1, pageSize: 50 });
+    expect(res.isError).toBeUndefined();
+    expect(JSON.parse(res.content[0].text)).toEqual({
+      items: [],
+      page: 1,
+      pageSize: 50,
+      totalCount: 0,
+      truncated: false,
+    });
+  });
+
+  it("elnora_tasks_create scrubs bearer tokens, API keys, presigned URLs, and stack traces on partial-success error", async () => {
+    const { client, invoke } = makeServerWithSpyClient();
+    vi.mocked(client.post).mockResolvedValueOnce({ id: TASK_ID });
+    const fakeBearer = "Bearer super_secret_token_9876543210";
+    const fakeKey = "elnora_live_secretKeyValue987654321";
+    const fakePresigned = "https://bucket.s3.amazonaws.com/obj?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=deadbeef";
+    vi.mocked(client.sendMessage).mockRejectedValueOnce(
+      new Error(`Upstream error with ${fakeBearer}, ${fakeKey}, and ${fakePresigned}\n    at internal (/app/dist/client.js:99:5)`),
+    );
+
+    const res = await invoke("elnora_tasks_create", { title: "Test", message: "Run protocol" });
+    expect(res.isError).toBe(true);
+    const body = JSON.parse(res.content[0].text) as { error: string; taskId: string };
+    expect(body.taskId).toBe(TASK_ID);
+    expect(body.error).toContain("Task created but initial message failed:");
+    expect(body.error).toContain("Retry with elnora_tasks_send.");
+    expect(body.error).toContain("[REDACTED]");
+    expect(body.error).not.toContain("super_secret_token");
+    expect(body.error).not.toContain(fakeKey);
+    expect(body.error).not.toContain("X-Amz-Signature");
+    expect(body.error).not.toContain("at internal");
+  });
+
+  it("elnora_tasks_create scrubs Axios error bodies on partial-success failure", async () => {
+    const { client, invoke } = makeServerWithSpyClient();
+    vi.mocked(client.post).mockResolvedValueOnce({ id: TASK_ID });
+    const headers = new AxiosHeaders();
+    const axiosErr = new AxiosError("Request failed", undefined, undefined, undefined, {
+      status: 500,
+      statusText: "Internal Server Error",
+      headers,
+      config: { headers } as never,
+      data: { message: "Auth header Bearer leaked_jwt_token_1234567890 failed at https://s3.amazonaws.com/x?X-Amz-Signature=abc" },
+    });
+    vi.mocked(client.sendMessage).mockRejectedValueOnce(axiosErr);
+
+    const res = await invoke("elnora_tasks_create", { title: "Test", message: "Run protocol" });
+    expect(res.isError).toBe(true);
+    const body = JSON.parse(res.content[0].text) as { error: string; taskId: string };
+    expect(body.taskId).toBe(TASK_ID);
+    expect(body.error).toContain("API request failed (500)");
+    expect(body.error).toContain("[REDACTED]");
+    expect(body.error).not.toContain("leaked_jwt_token");
+    expect(body.error).not.toContain("X-Amz-Signature");
+  });
+
+  it("elnora_protocols_generate scrubs credentials and URLs on partial-success failure", async () => {
+    const { client, invoke } = makeServerWithSpyClient();
+    vi.mocked(client.post).mockResolvedValueOnce({ id: TASK_ID });
+    vi.mocked(client.sendMessage).mockRejectedValueOnce(
+      new Error("Failed with Bearer proto_secret_token_12345678 at https://storage.googleapis.com/b/k?X-Goog-Signature=sig123"),
+    );
+
+    const res = await invoke("elnora_protocols_generate", { description: "HEK 293 cell passage protocol" });
+    expect(res.isError).toBe(true);
+    const body = JSON.parse(res.content[0].text) as { error: string; taskId: string };
+    expect(body.taskId).toBe(TASK_ID);
+    expect(body.error).toContain("[REDACTED]");
+    expect(body.error).not.toContain("proto_secret_token");
+    expect(body.error).not.toContain("X-Goog-Signature");
   });
 });

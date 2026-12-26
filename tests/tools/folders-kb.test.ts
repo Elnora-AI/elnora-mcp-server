@@ -42,10 +42,28 @@ describe("KB folder read tools", () => {
     expect(client.get).toHaveBeenCalledWith(`/folders/${FOLDER_ID}`);
   });
 
-  it("elnora_folders_files → GET /folders/{id}/files with pagination", async () => {
+  it("elnora_folders_files → GET /folders/{id}/files with pagination and preserves empty items: []", async () => {
     const { client, invoke } = makeServerWithSpyClient();
-    await invoke("elnora_folders_files", { folderId: FOLDER_ID, page: 1, pageSize: 25 });
+    vi.mocked(client.get).mockResolvedValueOnce({
+      items: [],
+      page: 1,
+      pageSize: 25,
+      totalCount: 0,
+      totalPages: 0,
+      hasNextPage: false,
+    });
+    const res = (await invoke("elnora_folders_files", { folderId: FOLDER_ID, page: 1, pageSize: 25 })) as {
+      content: { text: string }[];
+    };
     expect(client.get).toHaveBeenCalledWith(`/folders/${FOLDER_ID}/files`, { page: 1, pageSize: 25 });
+    expect(JSON.parse(res.content[0].text)).toEqual({
+      items: [],
+      page: 1,
+      pageSize: 25,
+      totalCount: 0,
+      totalPages: 0,
+      hasNextPage: false,
+    });
   });
 });
 

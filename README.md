@@ -147,34 +147,34 @@ A key has the scopes that were chosen when it was created.
 The scopes of the connection decide which tools it lists, for sign-ins and for API keys. What a call may do
 also depends on your role in the organization. `elnora_whoami` shows your organization, role, and scopes.
 
-Member, invitation, and API-key changes are made in the Elnora web app. Accept an invitation from its link in
-your browser.
+Some changes are made only in the [Elnora web app](https://platform.elnora.ai), also when you connect with an API
+key: organization members and invitations, billing and payment, SSO, creating or revoking API keys, and deleting
+your account. Accept an invitation from its link in your browser.
 
 ## Capabilities
 
 | Category | What you can do |
 |----------|-----------------|
 | Protocols | Generate optimized bioprotocols from natural language descriptions |
-| Tasks | Create conversation threads, send messages, get AI responses |
-| Messages | Chat with Elnora's AI within a task context |
-| Files | Upload, download, version, fork, and manage protocol files |
-| Folders | Organize files into nested folder structures |
+| Tasks | Create tasks, chat with Elnora's AI, read provenance and work records, manage attachments and runs |
+| Files | Upload, download, edit, version, fork, share, extract Office text, and run scripts |
+| Folders | Organize Knowledge Base files into nested folders, and share them |
 | Review | Approve or reject proposed Knowledge Base changes |
 | Library | Access the organization's shared protocol library |
-| Search | Full-text search across tasks, files, and all resources |
+| Search | Full-text search across tasks, files, file contents, and all resources |
 | Routines | Create, edit, pause, run, and delete scheduled and command routines |
 | Skills | View, edit, publish, and restore personal and organization skills |
 | Credits and usage | View credits, usage, and spend limits; manage saved usage views |
 | Knowledge sources | Sync knowledge from SharePoint, OneDrive, and Google Drive |
 | Connections | View providers and manage your personal connections |
-| Models | View the model catalogue and policy; request a task budget increase |
+| Models | View the model catalogue, the policy, and a preview of zero data retention; request a task budget increase |
 | Design | Manage the organization's design profile and logo |
 | Saved secrets | List saved secrets (metadata only, never the values) |
 | Bulk | Run up to 50 file, task, or review actions in one call |
-| Organizations | Settings, billing status, members (read), exports |
-| API Keys | List your keys |
+| Organizations | Settings, exports; read members, invitations, billing status, and SSO status |
+| API Keys | List your keys and read the creation policy |
 | Audit | Query organization audit logs |
-| Account | Manage user profile and agreements |
+| Account | View your identity, and manage your profile and agreements |
 | Feedback | Submit platform feedback |
 | Health | Verify API connectivity |
 
@@ -192,7 +192,7 @@ The assistant will call `elnora_protocols_generate` with your description. The c
 
 ### Search and read files
 
-> "List my files in Elnora, then show me the content of the most recent protocol"
+> "List my files in Elnora, then download the content of the most recent protocol"
 
 ### Manage tasks
 
@@ -200,7 +200,7 @@ The assistant will call `elnora_protocols_generate` with your description. The c
 
 ### Organize files in folders
 
-> "Create a folder called 'Q3 Assays' in my Elnora Knowledge Base, with a folder for each cell line inside it"
+> "Create a folder called 'Q3 Assays' in my Elnora Knowledge Base, add a folder for each cell line inside it, and share it with the organization"
 
 ## Troubleshooting
 

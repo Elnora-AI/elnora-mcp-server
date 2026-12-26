@@ -27,6 +27,34 @@ export interface TokenStore {
   setRefreshIndex(refreshToken: string, accessToken: string, ttlSeconds: number): Promise<void>;
   deleteRefreshIndex(refreshToken: string): Promise<void>;
 
+  // --- Grant family revocation & atomic rotation ---
+  /** Mark a grant family as revoked (tombstone) so concurrent or in-flight refreshes cannot keep rotated tokens alive. */
+  markGrantRevoked(grantId: string, ttlSeconds: number): Promise<void>;
+  /** Check whether a grant family has been tombstoned as revoked. */
+  isGrantRevoked(grantId: string): Promise<boolean>;
+  /**
+   * Hand off a refresh rotation: persist the replacement token record and refresh index, and retire the
+   * old refresh index, which only one caller can do. Returns false, and keeps no new tokens, if the grant
+   * was revoked or rotated concurrently.
+   */
+  rotateGrantAtomically(
+    oldAccessToken: string,
+    oldRefreshToken: string,
+    grantId: string,
+    newRecord: TokenRecord,
+    ttlSeconds: number,
+  ): Promise<boolean>;
+  /**
+   * Revoke an access or refresh token (including recently rotated lineage tokens) owned by `clientId`.
+   * The tombstone of its grant family comes first and ends the whole family at once, whatever a concurrent
+   * refresh still writes; then the active token state is deleted.
+   */
+  revokeTokenAtomically(
+    token: string,
+    clientId: string,
+    tombstoneTtlSeconds: number,
+  ): Promise<"access" | "refresh" | null>;
+
   // --- Validation cache (accessToken → the platform's last answer) ---
   getValidationCache(accessToken: string): Promise<TokenValidation | undefined>;
   setValidationCache(accessToken: string, validation: TokenValidation, ttlSeconds: number): Promise<void>;

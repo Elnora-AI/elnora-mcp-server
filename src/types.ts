@@ -70,6 +70,8 @@ export interface AuthorizationSession {
 
 /** Stored token mapping */
 export interface TokenRecord {
+  /** Shared grant family identifier preserved across refresh rotations for atomic revocation. */
+  grantId?: string;
   accessToken: string;
   refreshToken: string;
   platformToken: string;

@@ -308,7 +308,13 @@ export function registerFileTools(
         const endpoint = folderId ? `/folders/${folderId}/files/upload` : "/files/upload";
         const init = await client.post<{ fileId: string; versionId: string; uploadUrl: string }>(endpoint, initBody);
         if (!init?.fileId || !init?.versionId || !init?.uploadUrl) {
-          return { content: [{ type: "text" as const, text: `Error: Upload initiation returned incomplete response: ${JSON.stringify(init)}` }], isError: true };
+          return {
+            content: [{
+              type: "text" as const,
+              text: "Error: Upload initiation returned an incomplete response (missing fileId, versionId, or uploadUrl).",
+            }],
+            isError: true,
+          };
         }
         await client.putPresignedBytes(init.uploadUrl, bytes, mime);
         const confirmed = await client.post(`/files/${init.fileId}/upload/confirm`, undefined, { params: { versionId: init.versionId } });

@@ -181,6 +181,25 @@ describe("handleApiError", () => {
       "Error: Resource not found. Check the ID is correct.",
     );
   });
+
+  it("scrubs presigned URLs, bearer tokens, and stack traces from fallback errors", () => {
+    const presigned = "https://bucket.s3.amazonaws.com/path/file.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=secret999";
+    const bearer = "Bearer fake_secret_token_abcdef123456";
+    const err = new Error(`Upload failed at ${presigned} with ${bearer}\n    at sendMessage (/app/src/client.ts:42:11)`);
+    const result = handleApiError(err);
+
+    expect(result).not.toContain("X-Amz-Signature");
+    expect(result).not.toContain("secret999");
+    expect(result).not.toContain("fake_secret_token");
+    expect(result).not.toContain("at sendMessage");
+    expect(result).toContain("[REDACTED]");
+  });
+
+  it("caps long fallback error messages", () => {
+    const result = handleApiError(new Error("z".repeat(1000)));
+    expect(result.length).toBeLessThanOrEqual("Error: Unexpected error: ".length + 400);
+    expect(result.endsWith("...")).toBe(true);
+  });
 });
 
 describe("isRateLimited", () => {

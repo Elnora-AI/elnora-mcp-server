@@ -229,8 +229,8 @@ function renderTool(t: Captured): string {
 // category metadata
 // ---------------------------------------------------------------------------
 const CATEGORY: Record<string, { title: string; blurb: string }> = {
-	tasks: { title: "Tasks", blurb: "Create tasks and drive the Elnora agent." },
-	files: { title: "Files", blurb: "Upload, manage, and organize workspace files." },
+	tasks: { title: "Tasks", blurb: "Create tasks, send messages, inspect provenance, and drive the Elnora agent." },
+	files: { title: "Files", blurb: "Upload, download, edit, version, share, and execute workspace files." },
 	protocols: { title: "Protocols", blurb: "Generate and optimize bioprotocols." },
 	orgs: { title: "Organizations", blurb: "View your organization, its members and billing status, change its settings, and export its data." },
 	folders: { title: "Folders", blurb: "Create and manage folders." },
@@ -248,7 +248,7 @@ const CATEGORY: Record<string, { title: string; blurb: string }> = {
 	bulk: { title: "Bulk", blurb: "Run up to 50 file, task, or review actions in one call." },
 	"api-keys": { title: "API keys", blurb: "List your API keys and read the creation policy." },
 	audit: { title: "Audit", blurb: "Read your organization's audit log." },
-	account: { title: "Account", blurb: "Manage your account profile and agreements." },
+	account: { title: "Account", blurb: "View your identity, and manage your profile and legal agreements." },
 	feedback: { title: "Feedback", blurb: "Submit product feedback." },
 	health: { title: "Health", blurb: "Service health checks." },
 };

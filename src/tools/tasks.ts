@@ -153,11 +153,12 @@ export function registerTaskTools(
             const response = await client.sendMessage(task.id, trimmedMessage, fileRefs);
             return { content: [{ type: "text" as const, text: JSON.stringify({ ...task, initialResponse: response }) }] };
           } catch (msgError) {
+            const detail = handleApiError(msgError).replace(/^Error:\s*/, "").replace(/\.$/, "");
             return {
               content: [{
                 type: "text" as const,
                 text: JSON.stringify({
-                  error: `Task created but initial message failed. Retry with elnora_tasks_send. ${handleApiError(msgError)}`,
+                  error: `Task created but initial message failed: ${detail}. Retry with elnora_tasks_send.`,
                   taskId: task.id,
                 }),
               }],

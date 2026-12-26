@@ -3,6 +3,7 @@ import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelconte
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
+import crypto from "node:crypto";
 import express, { Request, Response, NextFunction } from "express";
 import rateLimit, { ipKeyGenerator, MemoryStore, type Options } from "express-rate-limit";
 import { ElnoraConfig } from "./types.js";
@@ -19,8 +20,38 @@ import { authzBindingCookieName, readSingleCookie, bindingCookieOptions } from "
 import { renderConsentErrorPage, CONSENT_CSP } from "./auth/consent-page.js";
 
 /** Rate-limit key of the client's address. Addresses of one IPv6 network share a key. */
-function clientAddressKey(req: Request): string {
+function clientAddressKey(req: Pick<Request, "ip" | "socket">): string {
   return ipKeyGenerator(req.ip || req.socket.remoteAddress || "unresolved");
+}
+
+/**
+ * Rate-limit key of an authenticated `/mcp` request: the person, whatever keys and sign-ins they use.
+ * While the platform has not named the user, the sign-in counts alone. Never the bare `clientId`, because
+ * unrelated people can share one OAuth client.
+ */
+export function derivePostAuthRateLimitKey(
+  req: Pick<Request, "auth" | "ip" | "socket">,
+  hmacSecret: string,
+): string {
+  const userId = req.auth?.extra?.userId;
+  if (typeof userId === "string" && userId) {
+    return `user:${userId}`;
+  }
+  const clientId = req.auth?.clientId || "unauthenticated";
+  const grantId = req.auth?.extra?.grantId;
+  if (typeof grantId === "string" && grantId) {
+    return `grant:${clientId}:${grantId}`;
+  }
+  const token = req.auth?.token;
+  if (typeof token === "string" && token) {
+    const tokenHash = crypto
+      .createHmac("sha256", hmacSecret)
+      .update(token)
+      .digest("hex")
+      .slice(0, 32);
+    return `token:${clientId}:${tokenHash}`;
+  }
+  return `client:${clientId}:${clientAddressKey(req)}`;
 }
 
 /**
@@ -291,11 +322,7 @@ export function createApp(
     limit: 150,
     standardHeaders: "draft-7",
     legacyHeaders: false,
-    keyGenerator: (req) => {
-      const userId = req.auth?.extra?.userId;
-      if (typeof userId === "string" && userId) return `user:${userId}`;
-      return `client:${req.auth?.clientId ?? "unauthenticated"}`;
-    },
+    keyGenerator: (req) => derivePostAuthRateLimitKey(req, config.mcpServiceKey),
     message: { error: "rate_limit_exceeded", error_description: "Too many requests. Please retry later." },
   });
 

@@ -105,6 +105,29 @@ describe("withGuard", () => {
     }
   });
 
+  it("redacts free-text audit reason on elnora_orgs_export from stderr logs", async () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const handler = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "{\"status\":\"queued\"}" }] });
+      const guarded = withGuard("elnora_orgs_export", () => makeContext(["orgs:export"]), handler);
+      await guarded({
+        action: "request",
+        orgId: "d1ff6d88-f3e6-465e-b1d6-89cd840b1dc5",
+        reason: "confidential patient review",
+      });
+      expect(handler).toHaveBeenCalled();
+      const rawLine = spy.mock.calls[0][0] as string;
+      expect(rawLine).not.toContain("confidential patient review");
+      expect(JSON.parse(rawLine)).toMatchObject({
+        tool: "elnora_orgs_export",
+        params: { action: "request", reason: "[REDACTED]" },
+        success: true,
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("catches thrown errors from handler and returns isError", async () => {
     const handler = vi.fn().mockRejectedValue(new Error("unexpected crash"));
     const guarded = withGuard("elnora_tasks_list", () => makeContext(["tasks:read"]), handler);

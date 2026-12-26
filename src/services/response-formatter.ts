@@ -54,8 +54,7 @@ export function formatToolResult(
   try {
     data = JSON.parse(jsonString);
   } catch {
-    if (jsonString.length <= limit) return jsonString;
-    return `${jsonString.slice(0, limit)}\n...[truncated ${jsonString.length - limit} chars]`;
+    return truncatePlainText(jsonString, limit);
   }
 
   data = shapeResult(data, options);
@@ -65,7 +64,16 @@ export function formatToolResult(
     return serialized;
   }
 
-  return JSON.stringify(truncateJson(data, limit));
+  const cut = JSON.stringify(truncateJson(data, limit));
+  return cut.length <= limit ? cut : truncatePlainText(serialized, limit); // no room for the markers
+}
+
+/** Cut plain text to `limit` characters, the notice at its end included. */
+function truncatePlainText(text: string, limit: number): string {
+  if (text.length <= limit) return text;
+  const notice = (omitted: number) => `\n...[truncated ${omitted} chars]`;
+  const keep = limit - notice(text.length).length;
+  return keep > 0 ? `${text.slice(0, keep)}${notice(text.length - keep)}` : text.slice(0, limit);
 }
 
 /**

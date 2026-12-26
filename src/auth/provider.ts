@@ -467,6 +467,13 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       throw new InvalidGrantError("Invalid refresh token");
     }
 
+    const grantId = record.grantId ?? accessTokenKey;
+    if (await this.store.isGrantRevoked(grantId)) {
+      await this.deleteGrant(accessTokenKey, refreshToken);
+      logAuthEvent("refresh_token_rejected", client.client_id, { reason: "grant_revoked" });
+      throw new InvalidGrantError("Refresh token is no longer valid");
+    }
+
     // Validate scope subset constraint (OAuth 2.1: refresh MUST NOT escalate scopes). A client may keep
     // sending the names it first asked for: retired ones are ignored, legacy ones count as what they map to.
     let refreshedScopes = record.scopes;
@@ -518,23 +525,21 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     }
 
     // Revocation may have won the race while the platform refresh was in flight. The grant must
-    // still be indexed and recorded before we persist anything or mint replacement tokens.
-    if (!(await this.grantStillCurrent(accessTokenKey, refreshToken))) {
+    // still be indexed, recorded, and unrevoked before we persist anything or mint replacement tokens.
+    if (!(await this.grantStillCurrent(accessTokenKey, refreshToken, grantId))) {
       logAuthEvent("refresh_token_rejected", client.client_id, { reason: "revoked_during_platform_refresh" });
       throw new InvalidGrantError("Refresh token is no longer valid");
     }
 
     // The platform has consumed the old platform refresh token, so atomically update the current
-    // grant ONLY if it still exists (SET XX) — never resurrect a grant revoked during refresh.
+    // grant ONLY if it still exists and its family is not revoked — never resurrect a revoked grant.
     const updated = await this.store.updateTokenRecordIfExists(
       accessTokenKey,
-      { ...record, platformToken: renewal.accessToken, platformRefreshToken: renewal.refreshToken },
+      { ...record, grantId, platformToken: renewal.accessToken, platformRefreshToken: renewal.refreshToken },
       REFRESH_TOKEN_TTL_SECONDS,
     );
 
-    // Check once more immediately before minting: revocation deletes the refresh index first, so a
-    // concurrent revokeToken() makes this exchange fail closed and purges any lingering token record.
-    if (!updated || !(await this.grantStillCurrent(accessTokenKey, refreshToken))) {
+    if (!updated || !(await this.grantStillCurrent(accessTokenKey, refreshToken, grantId))) {
       await Promise.allSettled([
         this.store.deleteTokenRecord(accessTokenKey),
         this.store.deleteValidationCache(accessTokenKey),
@@ -543,18 +548,34 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       throw new InvalidGrantError("Refresh token is no longer valid");
     }
 
-    const tokens = await this.issueTokens(
+    const { record: newRecord, tokens } = this.createTokenRecord(
       client.client_id,
       refreshedScopes,
       renewal.accessToken,
       resource?.toString() || record.resource,
       renewal.refreshToken,
       accessTokenTtl(requestedAt, renewal.expiresIn),
+      grantId,
     );
 
-    // Retire the old grant only once the new one exists. Its refresh token must be gone before the new tokens
-    // are returned; the rest is cleanup that must not cost the client the tokens it was just issued.
-    await this.store.deleteRefreshIndex(refreshToken);
+    // Write the new tokens and retire the old refresh token, unless the grant was revoked or rotated meanwhile.
+    const rotated = await this.store.rotateGrantAtomically(
+      accessTokenKey,
+      refreshToken,
+      grantId,
+      newRecord,
+      REFRESH_TOKEN_TTL_SECONDS,
+    );
+    if (!rotated) {
+      await Promise.allSettled([
+        this.store.deleteTokenRecord(accessTokenKey),
+        this.store.deleteValidationCache(accessTokenKey),
+      ]);
+      logAuthEvent("refresh_token_rejected", client.client_id, { reason: "revoked_during_refresh_handoff" });
+      throw new InvalidGrantError("Refresh token is no longer valid");
+    }
+
+    // Retire old access record & validation cache; cleanup errors must not cost the client its new tokens.
     const cleanup = await Promise.allSettled([
       this.store.deleteTokenRecord(accessTokenKey),
       this.store.deleteValidationCache(accessTokenKey),
@@ -563,6 +584,15 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       logAuthEvent("refresh_cleanup_failed", client.client_id);
     }
 
+    // Final fence: if a concurrent revocation tombstoned the shared grant family during handoff, purge the
+    // replacement tokens. A failed read must not cost the client its new tokens: each use of them checks again.
+    if (await this.store.isGrantRevoked(grantId).catch(() => false)) {
+      await this.deleteGrant(newRecord.accessToken, newRecord.refreshToken);
+      logAuthEvent("refresh_token_rejected", client.client_id, { reason: "revoked_during_refresh_handoff" });
+      throw new InvalidGrantError("Refresh token is no longer valid");
+    }
+
+    logAuthEvent("tokens_issued", client.client_id, { expiresAt: new Date(newRecord.expiresAt * 1000).toISOString() });
     logAuthEvent("refresh_token_rotation", client.client_id, {
       previousScopes: record.scopes,
       requestedScopes: scopes || record.scopes,
@@ -575,6 +605,12 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     const record = await this.store.getTokenRecord(token);
     if (!record) {
       throw new InvalidTokenError("Invalid access token");
+    }
+
+    const grantId = record.grantId ?? token;
+    if (await this.store.isGrantRevoked(grantId)) {
+      await this.deleteGrant(token, record.refreshToken);
+      throw new InvalidTokenError("Access token has been revoked");
     }
 
     // An expired access token is refused, but its grant is kept: the client's refresh token stays valid
@@ -612,7 +648,13 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     if (!valid) {
       return this.renewInPlace(token, record);
     }
-    // Cache successful validation
+    if (await this.store.isGrantRevoked(grantId)) {
+      await this.deleteGrant(token, record.refreshToken);
+      throw new InvalidTokenError("Access token has been revoked");
+    }
+
+    // Cache successful validation. The user id stays out of the token record: writing the record back here
+    // could undo a renewal that another request stored meanwhile.
     const validated: TokenValidation = {
       checkedAt: Math.floor(Date.now() / 1000),
       ...(userId ? { userId: String(userId) } : {}),
@@ -626,16 +668,21 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
   /**
    * The auth context of a request, from its grant and, when there is one, the platform's validation of it.
    * A platform token can hold fewer scopes than the grant (an older sign-in): then only those count.
+   * The platform token itself never goes in here.
    */
   private authInfo(token: string, record: TokenRecord, validation?: TokenValidation): AuthInfo {
     const platformScopes = validation?.scopes && new Set(normalizeScopes(validation.scopes));
+    const extra = {
+      ...(validation?.userId ? { userId: validation.userId } : {}),
+      ...(record.grantId ? { grantId: record.grantId } : {}),
+    };
     return {
       token,
       clientId: record.clientId,
       scopes: normalizeScopes(record.scopes).filter((s) => !platformScopes || platformScopes.has(s)),
       expiresAt: record.expiresAt,
       resource: record.resource ? new URL(record.resource) : undefined,
-      ...(validation?.userId ? { extra: { userId: validation.userId } } : {}),
+      ...(Object.keys(extra).length > 0 ? { extra } : {}),
     };
   }
 
@@ -646,37 +693,28 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
    */
   async getPlatformToken(accessToken: string): Promise<string | undefined> {
     const record = await this.store.getTokenRecord(accessToken);
-    return record?.platformToken;
+    if (!record) return undefined;
+    const grantId = record.grantId ?? accessToken;
+    if (await this.store.isGrantRevoked(grantId)) {
+      await this.deleteGrant(accessToken, record.refreshToken);
+      return undefined;
+    }
+    return record.platformToken;
   }
 
   async revokeToken(
     client: OAuthClientInformationFull,
     request: OAuthTokenRevocationRequest,
   ): Promise<void> {
-    const token = request.token;
-
-    // Check if it's an access token
-    const record = await this.store.getTokenRecord(token);
-    if (record && record.clientId === client.client_id) {
-      await this.store.deleteRefreshIndex(record.refreshToken);
-      await this.store.deleteTokenRecord(token);
-      await this.store.deleteValidationCache(token);
+    const revokedKind = await this.store.revokeTokenAtomically(
+      request.token,
+      client.client_id,
+      REFRESH_TOKEN_TTL_SECONDS,
+    );
+    if (revokedKind === "access") {
       logAuthEvent("access_token_revoked", client.client_id);
-      return;
-    }
-
-    // Check if it's a refresh token
-    const accessTokenKey = await this.store.getRefreshIndex(token);
-    if (accessTokenKey) {
-      const rec = await this.store.getTokenRecord(accessTokenKey);
-      if (rec && rec.clientId === client.client_id) {
-        // Remove reuse capability first: any in-flight refresh observes the missing index before it
-        // mints replacement tokens, then the record itself is deleted as the revoked-grant marker.
-        await this.store.deleteRefreshIndex(token);
-        await this.store.deleteTokenRecord(accessTokenKey);
-        await this.store.deleteValidationCache(accessTokenKey);
-        logAuthEvent("refresh_token_revoked", client.client_id);
-      }
+    } else if (revokedKind === "refresh") {
+      logAuthEvent("refresh_token_revoked", client.client_id);
     }
   }
 
@@ -799,6 +837,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
   }
 
   private async doRenewInPlace(token: string, record: TokenRecord): Promise<AuthInfo> {
+    const grantId = record.grantId ?? token;
     if (record.platformRefreshToken) {
       const renewal = await this.renewPlatformTokens(record.platformRefreshToken, record.clientId, "in_place");
       if (renewal.kind === "unavailable") {
@@ -806,7 +845,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       }
       if (renewal.kind === "renewed") {
         // Ensure revocation did not win the race while platform refresh was in flight.
-        if (record.refreshToken && !(await this.grantStillCurrent(token, record.refreshToken))) {
+        if (record.refreshToken && !(await this.grantStillCurrent(token, record.refreshToken, grantId))) {
           await Promise.allSettled([
             this.store.deleteTokenRecord(token),
             this.store.deleteValidationCache(token),
@@ -816,11 +855,12 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
         }
         const updatedRecord: TokenRecord = {
           ...record,
+          grantId,
           platformToken: renewal.accessToken,
           platformRefreshToken: renewal.refreshToken,
         };
         const persisted = await this.store.updateTokenRecordIfExists(token, updatedRecord, REFRESH_TOKEN_TTL_SECONDS);
-        if (!persisted || (record.refreshToken && !(await this.grantStillCurrent(token, record.refreshToken)))) {
+        if (!persisted || (record.refreshToken && !(await this.grantStillCurrent(token, record.refreshToken, grantId)))) {
           await Promise.allSettled([
             this.store.deleteTokenRecord(token),
             this.store.deleteValidationCache(token),
@@ -830,7 +870,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
         }
         logAuthEvent("platform_token_refreshed", record.clientId);
         // Not cached: a renewal does not name the user or scopes, so the next request validates the new token.
-        return this.authInfo(token, record);
+        return this.authInfo(token, updatedRecord);
       }
       // A refresh of this grant may have renewed it meanwhile with the same single-use token
       const current = await this.renewedConcurrently(token, record.platformRefreshToken, renewal.reason);
@@ -907,28 +947,31 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     await this.store.deleteValidationCache(accessToken);
   }
 
-  /** Whether the exact grant being refreshed is still live in the shared store. */
-  private async grantStillCurrent(accessToken: string, refreshToken: string): Promise<boolean> {
-    const [indexedAccessToken, record] = await Promise.all([
+  /** Whether the exact grant being refreshed is still live and unrevoked in the shared store. */
+  private async grantStillCurrent(accessToken: string, refreshToken: string, grantId: string): Promise<boolean> {
+    const [revoked, indexedAccessToken, record] = await Promise.all([
+      this.store.isGrantRevoked(grantId),
       this.store.getRefreshIndex(refreshToken),
       this.store.getTokenRecord(accessToken),
     ]);
-    return indexedAccessToken === accessToken && record?.refreshToken === refreshToken;
+    return !revoked && indexedAccessToken === accessToken && record?.refreshToken === refreshToken;
   }
 
-  private async issueTokens(
+  private createTokenRecord(
     clientId: string,
     scopes: string[],
     platformToken: string,
     resource: string | undefined,
     platformRefreshToken: string | undefined,
     accessTtlSeconds: number,
-  ): Promise<OAuthTokens> {
+    grantId: string,
+  ): { record: TokenRecord; tokens: OAuthTokens } {
     const accessToken = crypto.randomBytes(32).toString("base64url");
     const refreshToken = crypto.randomBytes(32).toString("base64url");
     const now = Math.floor(Date.now() / 1000);
 
     const record: TokenRecord = {
+      grantId,
       accessToken,
       refreshToken,
       platformToken,
@@ -940,17 +983,41 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       createdAt: now,
     };
 
-    await this.store.setTokenRecord(accessToken, record, REFRESH_TOKEN_TTL_SECONDS);
-    await this.store.setRefreshIndex(refreshToken, accessToken, REFRESH_TOKEN_TTL_SECONDS);
-
-    logAuthEvent("tokens_issued", clientId, { expiresAt: new Date((now + accessTtlSeconds) * 1000).toISOString() });
-
     return {
-      access_token: accessToken,
-      token_type: "Bearer",
-      expires_in: accessTtlSeconds,
-      refresh_token: refreshToken,
-      scope: normalizeScopes(scopes).join(" "),
+      record,
+      tokens: {
+        access_token: accessToken,
+        token_type: "Bearer",
+        expires_in: accessTtlSeconds,
+        refresh_token: refreshToken,
+        scope: normalizeScopes(scopes).join(" "),
+      },
     };
+  }
+
+  private async issueTokens(
+    clientId: string,
+    scopes: string[],
+    platformToken: string,
+    resource: string | undefined,
+    platformRefreshToken: string | undefined,
+    accessTtlSeconds: number,
+  ): Promise<OAuthTokens> {
+    const { record, tokens } = this.createTokenRecord(
+      clientId,
+      scopes,
+      platformToken,
+      resource,
+      platformRefreshToken,
+      accessTtlSeconds,
+      crypto.randomBytes(16).toString("base64url"),
+    );
+
+    await this.store.setTokenRecord(record.accessToken, record, REFRESH_TOKEN_TTL_SECONDS);
+    await this.store.setRefreshIndex(record.refreshToken, record.accessToken, REFRESH_TOKEN_TTL_SECONDS);
+
+    logAuthEvent("tokens_issued", clientId, { expiresAt: new Date(record.expiresAt * 1000).toISOString() });
+
+    return tokens;
   }
 }
