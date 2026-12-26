@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError } from "../services/error-handler.js";
+import { actionsOf } from "./scope-guard.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
@@ -27,18 +28,7 @@ export function registerModelTools(
       description:
         "Inspect model catalogue, active org policy, ZDR preview, own-key gaps, notices, changes, requests, and budget requests (models:read) or request a task budget increase (usage:write). createBudgetRequest e-mails the approvers.",
       inputSchema: {
-        action: z.enum([
-          "catalogue",
-          "policy",
-          "zdrPreview",
-          "ownKeyGaps",
-          "logos",
-          "notice",
-          "changes",
-          "requests",
-          "budgetRequests",
-          "createBudgetRequest",
-        ]).describe("Operation to perform"),
+        action: z.enum(actionsOf("elnora_models")).describe("Operation to perform"),
         provider: z.string().max(64).optional().describe("Provider filter (ownKeyGaps)"),
         author: z.string().max(64).optional().describe("Optional maker/author filter (catalogue)"),
         q: z.string().max(120).optional().describe("Optional substring filter on model id/name (catalogue)"),

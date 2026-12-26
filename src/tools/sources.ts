@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError } from "../services/error-handler.js";
+import { actionsOf } from "./scope-guard.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
@@ -22,7 +23,7 @@ export function registerSourceTools(
       description:
         "Manage external Knowledge Sources (SharePoint, OneDrive, Google Drive sync). Actions: list, items (sources:read); create, update, sync, stop, recover, delete (sources:write).",
       inputSchema: {
-        action: z.enum(["list", "items", "create", "update", "sync", "stop", "recover", "delete"]).describe("Operation to perform"),
+        action: z.enum(actionsOf("elnora_sources")).describe("Operation to perform"),
         sourceId: z.string().uuid().optional().describe("Knowledge source UUID (for items, update, sync, stop, recover, delete)"),
         connectionId: z.string().max(128).optional().describe("Connected storage connection ID (create)"),
         link: z.string().max(2000).optional().describe("Folder/library share URL (create)"),

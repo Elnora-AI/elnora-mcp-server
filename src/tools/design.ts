@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError } from "../services/error-handler.js";
+import { actionsOf } from "./scope-guard.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
@@ -21,7 +22,7 @@ export function registerDesignTools(
       description:
         "Manage the organization's brand design profile and deliverable logo. Actions: get (design:read); update, reset, uploadLogo, deleteLogo (design:write).",
       inputSchema: {
-        action: z.enum(["get", "update", "reset", "uploadLogo", "deleteLogo"]).describe("Operation to perform"),
+        action: z.enum(actionsOf("elnora_design")).describe("Operation to perform"),
         content: z.string().max(50_000).optional().describe("Markdown design profile content (update)"),
         mime: z.enum(["image/png", "image/jpeg", "image/webp"]).optional().describe("Logo MIME type (uploadLogo)"),
         data: z.string().max(1_000_000).optional().describe("Base64 logo image, up to about 700 KB (uploadLogo)"),

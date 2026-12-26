@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError, isRateLimited } from "../services/error-handler.js";
+import { actionsOf } from "./scope-guard.js";
 import { withGuard } from "./with-guard.js";
 import { decodeInlineContent, INLINE_UPLOAD_LIMIT_ERROR, MAX_INLINE_UPLOAD_BYTES, uploadBytes } from "./files.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
@@ -45,19 +46,7 @@ export function registerBulkTools(
       description:
         "Execute up to 50 bulk actions in one round-trip with bounded concurrency and partial-failure reporting. Actions: filesMove, filesArchive, filesRestore, filesCopy, filesShare, filesUnshare, filesUploadContent (files:write); reviewApprove, reviewReject (files:read and files:write); tasksArchive (tasks:write); tasksUnarchive (tasks:read and tasks:write). filesUploadContent takes up to about 700 KB per call; for more use elnora_files_upload, PUT the bytes to its uploadUrl, then elnora_files_confirmUpload.",
       inputSchema: {
-        action: z.enum([
-          "filesMove",
-          "filesArchive",
-          "filesRestore",
-          "filesCopy",
-          "filesShare",
-          "filesUnshare",
-          "filesUploadContent",
-          "tasksArchive",
-          "tasksUnarchive",
-          "reviewApprove",
-          "reviewReject",
-        ]).describe("Bulk operation"),
+        action: z.enum(actionsOf("elnora_bulk")).describe("Bulk operation"),
         ids: z.array(z.string().uuid()).min(1).max(MAX_BULK_ITEMS).optional().describe("Target UUIDs (files, tasks, or review items)"),
         destinationFolderId: z.string().uuid().optional().describe("Target folder UUID (filesMove, filesCopy, filesUploadContent)"),
         userId: z.number().int().positive().optional().describe("Recipient user ID (filesShare)"),

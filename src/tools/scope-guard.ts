@@ -172,7 +172,7 @@ export const TOOL_SCOPES: Record<string, string[]> = {
  * Every action is checked fail-closed before handler execution, AND tools/list visibility
  * checks whether the caller satisfies ANY action scope of a consolidated tool.
  */
-export const TOOL_ACTION_SCOPES: Record<string, Record<string, string[]>> = {
+const TOOL_ACTION_SCOPES = {
   elnora_orgs_export: {
     request: ["orgs:export"],
     status: ["orgs:export"],
@@ -181,25 +181,25 @@ export const TOOL_ACTION_SCOPES: Record<string, Record<string, string[]>> = {
   elnora_routines: {
     list: ["routines:read"],
     get: ["routines:read"],
-    versions: ["routines:read"],
-    orgList: ["routines:read"],
     create: ["routines:write"],
     update: ["routines:read", "routines:write"],
     delete: ["routines:write"],
     runNow: ["routines:write"],
+    versions: ["routines:read"],
+    orgList: ["routines:read"],
     orgSetEnabled: ["routines:write"],
     takeOver: ["routines:read", "routines:write"],
   },
   elnora_skills: {
     list: ["skills:read"],
     get: ["skills:read"],
-    members: ["skills:read"],
-    memberGet: ["skills:read"],
     update: ["skills:write"],
     restore: ["skills:write"],
     publish: ["skills:write"],
-    memberPublish: ["skills:write"],
     delete: ["skills:write"],
+    members: ["skills:read"],
+    memberGet: ["skills:read"],
+    memberPublish: ["skills:write"],
   },
   elnora_credits_usage: {
     balance: ["usage:read"],
@@ -223,11 +223,11 @@ export const TOOL_ACTION_SCOPES: Record<string, Record<string, string[]>> = {
     myActivityRow: ["usage:read"],
     money: ["usage:read"],
     views: ["usage:read"],
-    limits: ["usage:read"],
-    myLimits: ["usage:read"],
     createView: ["usage:write"],
     updateView: ["usage:write"],
     deleteView: ["usage:write"],
+    limits: ["usage:read"],
+    myLimits: ["usage:read"],
   },
   elnora_sources: {
     list: ["sources:read"],
@@ -288,7 +288,17 @@ export const TOOL_ACTION_SCOPES: Record<string, Record<string, string[]>> = {
     reviewApprove: ["files:read", "files:write"],
     reviewReject: ["files:read", "files:write"],
   },
-};
+} satisfies Record<string, Record<string, string[]>>;
+
+function actionScopesOf(toolName: string): Record<string, string[]> | undefined {
+  return (TOOL_ACTION_SCOPES as Record<string, Record<string, string[]>>)[toolName];
+}
+
+/** The values of a tool's `action` parameter, in the order of the table above. */
+export function actionsOf<T extends keyof typeof TOOL_ACTION_SCOPES>(toolName: T) {
+  type Action = Extract<keyof (typeof TOOL_ACTION_SCOPES)[T], string>;
+  return Object.keys(TOOL_ACTION_SCOPES[toolName]) as [Action, ...Action[]];
+}
 
 function satisfiesAll(required: string[], granted: Set<string>): boolean {
   return required.every((s) => granted.has(s));
@@ -306,7 +316,7 @@ export function isToolVisibleForScopes(toolName: string, grantedScopes: readonly
   if (baseRequired.length === 0) return true;
 
   const granted = new Set<string>(normalizeScopes(grantedScopes));
-  const actionMap = TOOL_ACTION_SCOPES[toolName];
+  const actionMap = actionScopesOf(toolName);
   if (actionMap) {
     return Object.values(actionMap).some((req) => satisfiesAll(req, granted));
   }
@@ -323,7 +333,7 @@ export function getRequiredScopesForCall(
   const base = TOOL_SCOPES[toolName];
   if (base === undefined) return undefined;
 
-  const actionMap = TOOL_ACTION_SCOPES[toolName];
+  const actionMap = actionScopesOf(toolName);
   if (actionMap) {
     const action = typeof params?.action === "string" ? params.action : "";
     if (!Object.hasOwn(actionMap, action)) {

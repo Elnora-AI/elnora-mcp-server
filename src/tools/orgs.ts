@@ -4,6 +4,7 @@ import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError } from "../services/error-handler.js";
+import { actionsOf } from "./scope-guard.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
@@ -285,7 +286,7 @@ export function registerOrgTools(
       title: "elnora_orgs_export",
       description: "Request, check status, or download a compliance data export for an organization (requires orgs:export). A request e-mails every Owner of the organization.",
       inputSchema: {
-        action: z.enum(["request", "status", "download"]).describe("Export action"),
+        action: z.enum(actionsOf("elnora_orgs_export")).describe("Export action"),
         orgId: z.string().uuid().describe("Organization UUID"),
         jobId: z.string().uuid().optional().describe("Export job UUID (required for status and download)"),
         reason: z.string().max(500).optional().describe("Audit reason for requesting/downloading the export"),

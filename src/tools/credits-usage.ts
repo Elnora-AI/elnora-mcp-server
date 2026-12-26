@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError } from "../services/error-handler.js";
+import { actionsOf } from "./scope-guard.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
@@ -41,34 +42,7 @@ export function registerCreditsUsageTools(
       description:
         "Inspect credits, billing status, spend limits, usage ledger/activity/CSV exports (usage:read) and manage saved usage views (usage:write). In limits and myLimits, a limit that is left out means no limit.",
       inputSchema: {
-        action: z.enum([
-          "balance",
-          "notice",
-          "orders",
-          "topUpOptions",
-          "billingDetails",
-          "autoTopUp",
-          "summary",
-          "events",
-          "eventsCsv",
-          "query",
-          "queryCsv",
-          "activity",
-          "activityCsv",
-          "activityRow",
-          "myQuery",
-          "myQueryCsv",
-          "myActivity",
-          "myActivityCsv",
-          "myActivityRow",
-          "money",
-          "views",
-          "createView",
-          "updateView",
-          "deleteView",
-          "limits",
-          "myLimits",
-        ]).describe("Operation to perform"),
+        action: z.enum(actionsOf("elnora_credits_usage")).describe("Operation to perform"),
         id: z.string().uuid().optional().describe("Activity row UUID or saved view UUID"),
         range: z.string().max(40).optional().describe("Preset window (today, last_7_days, last_30_days, this_month, etc.)"),
         from: z.string().max(40).optional().describe("ISO-8601 start date/time"),

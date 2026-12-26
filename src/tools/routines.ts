@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError } from "../services/error-handler.js";
+import { actionsOf } from "./scope-guard.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
@@ -35,18 +36,7 @@ export function registerRoutineTools(
         "Until then a new routine does not run, and an active one keeps its old version. " +
         "Pause and resume work at once. runNow uses credits.",
       inputSchema: {
-        action: z.enum([
-          "list",
-          "get",
-          "create",
-          "update",
-          "delete",
-          "runNow",
-          "versions",
-          "orgList",
-          "orgSetEnabled",
-          "takeOver",
-        ]).describe("Operation to perform"),
+        action: z.enum(actionsOf("elnora_routines")).describe("Operation to perform"),
         routineId: z.string().uuid().optional().describe("Routine UUID (for get, update, delete, runNow, versions, takeOver)"),
         name: z.string().min(1).max(120).optional().describe("Routine name (create/update)"),
         instructions: z.string().min(1).max(4000).optional().describe("Routine instructions / prompt (create/update)"),

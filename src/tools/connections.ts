@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError } from "../services/error-handler.js";
+import { actionsOf } from "./scope-guard.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
@@ -26,19 +27,7 @@ export function registerConnectionTools(
       description:
         "Inspect provider catalog, MCP connections, and Slack status (connections:read) or manage your personal (scope='user') MCP connections (connections:write).",
       inputSchema: {
-        action: z.enum([
-          "providers",
-          "registry",
-          "inventory",
-          "list",
-          "slack",
-          "create",
-          "update",
-          "setEnabled",
-          "setDefault",
-          "probe",
-          "delete",
-        ]).describe("Operation to perform"),
+        action: z.enum(actionsOf("elnora_connections")).describe("Operation to perform"),
         connectionId: connIdSchema.optional().describe("Connection ID (update, setEnabled, setDefault, probe, delete)"),
         scope: z.enum(["all", "user", "org"]).default("user").describe("Scope: all/user/org for list; machine writes are restricted to 'user'"),
         includeArchived: z.boolean().default(false).describe("Include archived connections (list)"),

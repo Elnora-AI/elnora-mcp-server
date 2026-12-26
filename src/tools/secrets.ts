@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError } from "../services/error-handler.js";
+import { actionsOf } from "./scope-guard.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
@@ -22,7 +23,7 @@ export function registerSecretTools(
       description:
         "List saved secret metadata (IDs, providers, status — NEVER secret values). Actions: listOrg, listMine (secrets:read).",
       inputSchema: {
-        action: z.enum(["listOrg", "listMine"]).default("listMine").describe("List org-level or personal secret metadata"),
+        action: z.enum(actionsOf("elnora_secrets")).default("listMine").describe("List org-level or personal secret metadata"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },

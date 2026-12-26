@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError } from "../services/error-handler.js";
+import { actionsOf } from "./scope-guard.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
@@ -23,17 +24,7 @@ export function registerSkillTools(
       description:
         "Manage personal and organization skills/workflows. Actions: list, get, members, memberGet (skills:read); update, restore, publish, memberPublish, delete (skills:write).",
       inputSchema: {
-        action: z.enum([
-          "list",
-          "get",
-          "update",
-          "restore",
-          "publish",
-          "delete",
-          "members",
-          "memberGet",
-          "memberPublish",
-        ]).describe("Operation to perform"),
+        action: z.enum(actionsOf("elnora_skills")).describe("Operation to perform"),
         scope: z.enum(["user", "org"]).default("user").describe("Skill scope: user or org (for list, get, update, restore, delete)"),
         slug: slugSchema.optional().describe("Skill slug (required for get, update, restore, publish, delete, memberGet, memberPublish)"),
         userId: z.number().int().positive().optional().describe("Member user ID (required for memberGet, memberPublish)"),
