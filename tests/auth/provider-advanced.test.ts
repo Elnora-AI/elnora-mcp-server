@@ -60,12 +60,14 @@ async function issueTokens(provider: ElnoraOAuthProvider) {
 }
 
 describe("ElnoraOAuthProvider — advanced flows", () => {
+  let store: InMemoryTokenStore;
   let provider: ElnoraOAuthProvider;
 
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(axios.post).mockReset();
-    provider = new ElnoraOAuthProvider(config, new InMemoryTokenStore(), new InMemoryClientsStore());
+    store = new InMemoryTokenStore();
+    provider = new ElnoraOAuthProvider(config, store, new InMemoryClientsStore());
   });
 
   describe("verifyAccessToken", () => {
@@ -150,6 +152,36 @@ describe("ElnoraOAuthProvider — advanced flows", () => {
       expect(authInfo.token).toBe(tokens.access_token);
     });
 
+    it("returns AuthInfo with tenant principal metadata without leaking platformToken", async () => {
+      const { tokens, client } = await issueTokens(provider);
+
+      vi.mocked(axios.post).mockResolvedValueOnce({
+        data: { valid: true, userId: "user-42", organizationId: "org-99" },
+      });
+
+      const first = await provider.verifyAccessToken(tokens.access_token);
+      expect(first.clientId).toBe(client.client_id);
+      expect(first.extra?.userId).toBe("user-42");
+      expect(first.extra?.organizationId).toBe("org-99");
+      expect(first.extra?.grantId).toEqual(expect.any(String));
+      expect(first.extra?.platformToken).toBeUndefined();
+
+      // Validation-cache hit retains persisted principal metadata and grantId.
+      const cached = await provider.verifyAccessToken(tokens.access_token);
+      expect(cached.extra?.userId).toBe("user-42");
+      expect(cached.extra?.organizationId).toBe("org-99");
+      expect(cached.extra?.grantId).toBe(first.extra?.grantId);
+      expect(cached.extra?.platformToken).toBeUndefined();
+
+      // Refresh rotation preserves the same grantId and principal metadata.
+      vi.mocked(axios.post).mockResolvedValueOnce(platformRenewal);
+      const rotated = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+      const rotatedRecord = await store.getTokenRecord(rotated.access_token);
+      expect(rotatedRecord?.grantId).toBe(first.extra?.grantId);
+      expect(rotatedRecord?.userId).toBe("user-42");
+      expect(rotatedRecord?.organizationId).toBe("org-99");
+    });
+
     it("throws for expired token", async () => {
       const { tokens } = await issueTokens(provider);
 
@@ -204,6 +236,57 @@ describe("ElnoraOAuthProvider — advanced flows", () => {
 
       await expect(exchange).rejects.toBeInstanceOf(InvalidGrantError);
       await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow("Invalid refresh token");
+    });
+
+    it("blocks and purges replacement tokens when revokeToken races during the refresh handoff write", async () => {
+      const { tokens, client } = await issueTokens(provider);
+      vi.mocked(axios.post).mockResolvedValueOnce(platformRenewal);
+
+      let mintedAccessToken: string | undefined;
+      const origSetRefreshIndex = store.setRefreshIndex.bind(store);
+      vi.spyOn(store, "setRefreshIndex").mockImplementationOnce(async (refreshToken, accessToken, ttl) => {
+        mintedAccessToken = accessToken;
+        // Concurrent revocation arrives right in the middle of persisting the rotated tokens.
+        await provider.revokeToken(client, { token: tokens.access_token, token_type_hint: "access_token" });
+        return origSetRefreshIndex(refreshToken, accessToken, ttl);
+      });
+
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(InvalidGrantError);
+      expect(mintedAccessToken).toBeDefined();
+      expect(await store.getTokenRecord(mintedAccessToken!)).toBeUndefined();
+      await expect(provider.verifyAccessToken(mintedAccessToken!)).rejects.toThrow("Invalid access token");
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow("Invalid refresh token");
+    });
+
+    it("purges newly rotated tokens when revokeToken races between atomic swap and old-access cleanup", async () => {
+      const { tokens, client } = await issueTokens(provider);
+      vi.mocked(axios.post).mockResolvedValueOnce(platformRenewal);
+
+      const origDeleteTokenRecord = store.deleteTokenRecord.bind(store);
+      vi.spyOn(store, "deleteTokenRecord").mockImplementationOnce(async (accessToken) => {
+        // Concurrent revocation of the old access token hits right after the swap committed.
+        await provider.revokeToken(client, { token: tokens.access_token, token_type_hint: "access_token" });
+        return origDeleteTokenRecord(accessToken);
+      });
+
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(InvalidGrantError);
+      await expect(provider.verifyAccessToken(tokens.access_token)).rejects.toThrow("Invalid access token");
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow("Invalid refresh token");
+    });
+
+    it("invalidates rotated tokens when a concurrent revokeToken arrives with the just-rotated old token", async () => {
+      const { tokens, client } = await issueTokens(provider);
+      vi.mocked(axios.post).mockResolvedValueOnce(platformRenewal);
+
+      const rotated = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+
+      // Revocation of the old refresh/access token arrives just after rotation committed;
+      // the shared grant family tombstone invalidates the newly minted tokens immediately.
+      await provider.revokeToken(client, { token: tokens.refresh_token!, token_type_hint: "refresh_token" });
+
+      await expect(provider.verifyAccessToken(rotated.access_token)).rejects.toThrow("Access token has been revoked");
+      expect(await provider.getPlatformToken(rotated.access_token)).toBeUndefined();
+      await expect(provider.exchangeRefreshToken(client, rotated.refresh_token!)).rejects.toBeInstanceOf(InvalidGrantError);
     });
 
     it("invalidates old refresh token after rotation", async () => {

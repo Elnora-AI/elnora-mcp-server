@@ -11,6 +11,21 @@ export class InMemoryTokenStore implements TokenStore {
   private refreshIndex = new Map<string, string>();
   private validationCache = new Map<string, number>();
   private apiKeyValidations = new Map<string, CachedApiKeyValidationResult | null>();
+  private revokedGrants = new Set<string>();
+  private grantLineage = new Map<string, { grantId: string; clientId: string; tokenType: "access" | "refresh" }>();
+
+  /** Schedule a TTL cleanup safely even when ttlSeconds exceeds the 32-bit setTimeout cap (~24.8 days). */
+  private scheduleCleanup(cleanup: () => void, ttlSeconds: number): void {
+    const totalMs = ttlSeconds * 1000;
+    const MAX_TIMEOUT = 2_147_483_647; // 2^31 - 1
+    if (totalMs <= MAX_TIMEOUT) {
+      setTimeout(cleanup, totalMs).unref();
+    } else {
+      setTimeout(() => {
+        setTimeout(cleanup, totalMs - MAX_TIMEOUT).unref();
+      }, MAX_TIMEOUT).unref();
+    }
+  }
 
   // --- Sessions ---
   async getSession(authCode: string): Promise<AuthorizationSession | undefined> {
@@ -55,7 +70,8 @@ export class InMemoryTokenStore implements TokenStore {
   }
 
   async updateTokenRecordIfExists(accessToken: string, record: TokenRecord, ttlSeconds: number): Promise<boolean> {
-    if (!this.tokenRecords.has(accessToken)) {
+    const grantId = record.grantId ?? accessToken;
+    if (this.revokedGrants.has(grantId) || !this.tokenRecords.has(accessToken)) {
       return false;
     }
     await this.setTokenRecord(accessToken, record, ttlSeconds);
@@ -73,20 +89,103 @@ export class InMemoryTokenStore implements TokenStore {
 
   async setRefreshIndex(refreshToken: string, accessToken: string, ttlSeconds: number): Promise<void> {
     this.refreshIndex.set(refreshToken, accessToken);
-    const totalMs = ttlSeconds * 1000;
-    const MAX_TIMEOUT = 2_147_483_647;
-    const cleanup = () => this.refreshIndex.delete(refreshToken);
-    if (totalMs <= MAX_TIMEOUT) {
-      setTimeout(cleanup, totalMs).unref();
-    } else {
-      setTimeout(() => {
-        setTimeout(cleanup, totalMs - MAX_TIMEOUT).unref();
-      }, MAX_TIMEOUT).unref();
-    }
+    this.scheduleCleanup(() => this.refreshIndex.delete(refreshToken), ttlSeconds);
   }
 
   async deleteRefreshIndex(refreshToken: string): Promise<void> {
     this.refreshIndex.delete(refreshToken);
+  }
+
+  // --- Grant family revocation & atomic rotation ---
+  async markGrantRevoked(grantId: string, ttlSeconds: number): Promise<void> {
+    this.revokedGrants.add(grantId);
+    this.scheduleCleanup(() => this.revokedGrants.delete(grantId), ttlSeconds);
+  }
+
+  async isGrantRevoked(grantId: string): Promise<boolean> {
+    return this.revokedGrants.has(grantId);
+  }
+
+  async rotateGrantAtomically(
+    oldAccessToken: string,
+    oldRefreshToken: string,
+    grantId: string,
+    newRecord: TokenRecord,
+    ttlSeconds: number,
+  ): Promise<boolean> {
+    if (
+      this.revokedGrants.has(grantId) ||
+      this.refreshIndex.get(oldRefreshToken) !== oldAccessToken ||
+      !this.tokenRecords.has(oldAccessToken)
+    ) {
+      return false;
+    }
+    try {
+      await this.setTokenRecord(newRecord.accessToken, newRecord, ttlSeconds);
+      await this.setRefreshIndex(newRecord.refreshToken, newRecord.accessToken, ttlSeconds);
+    } catch (err) {
+      this.tokenRecords.delete(newRecord.accessToken);
+      this.refreshIndex.delete(newRecord.refreshToken);
+      throw err;
+    }
+    // Re-check synchronously after awaits: if a concurrent revocation or rotation intervened,
+    // purge the newly written tokens and fail closed.
+    if (
+      this.revokedGrants.has(grantId) ||
+      this.refreshIndex.get(oldRefreshToken) !== oldAccessToken ||
+      !this.tokenRecords.has(oldAccessToken)
+    ) {
+      this.tokenRecords.delete(newRecord.accessToken);
+      this.refreshIndex.delete(newRecord.refreshToken);
+      return false;
+    }
+    this.refreshIndex.delete(oldRefreshToken);
+    this.grantLineage.set(oldAccessToken, { grantId, clientId: newRecord.clientId, tokenType: "access" });
+    this.scheduleCleanup(() => this.grantLineage.delete(oldAccessToken), ttlSeconds);
+    this.grantLineage.set(oldRefreshToken, { grantId, clientId: newRecord.clientId, tokenType: "refresh" });
+    this.scheduleCleanup(() => this.grantLineage.delete(oldRefreshToken), ttlSeconds);
+    return true;
+  }
+
+  async revokeTokenAtomically(
+    token: string,
+    clientId: string,
+    tombstoneTtlSeconds: number,
+  ): Promise<"access" | "refresh" | null> {
+    const record = this.tokenRecords.get(token);
+    if (record) {
+      if (record.clientId !== clientId) return null;
+      const grantId = record.grantId ?? token;
+      this.revokedGrants.add(grantId);
+      this.scheduleCleanup(() => this.revokedGrants.delete(grantId), tombstoneTtlSeconds);
+      this.refreshIndex.delete(record.refreshToken);
+      this.tokenRecords.delete(token);
+      this.validationCache.delete(token);
+      return "access";
+    }
+
+    const accessTokenKey = this.refreshIndex.get(token);
+    if (accessTokenKey) {
+      const rec = this.tokenRecords.get(accessTokenKey);
+      if (!rec || rec.clientId !== clientId) return null;
+      const grantId = rec.grantId ?? accessTokenKey;
+      this.revokedGrants.add(grantId);
+      this.scheduleCleanup(() => this.revokedGrants.delete(grantId), tombstoneTtlSeconds);
+      this.refreshIndex.delete(token);
+      this.tokenRecords.delete(accessTokenKey);
+      this.validationCache.delete(accessTokenKey);
+      return "refresh";
+    }
+
+    const lineage = this.grantLineage.get(token);
+    if (lineage && lineage.clientId === clientId) {
+      this.revokedGrants.add(lineage.grantId);
+      this.scheduleCleanup(() => this.revokedGrants.delete(lineage.grantId), tombstoneTtlSeconds);
+      this.grantLineage.delete(token);
+      return lineage.tokenType;
+    }
+
+    return null;
   }
 
   // --- Validation cache ---

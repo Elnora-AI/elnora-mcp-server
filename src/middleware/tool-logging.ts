@@ -98,6 +98,7 @@ const REDACT_PII_KEYS = new Set([
   "servicekey",
   "link",
   "url",
+  "reason",
 ]);
 const REDACT_ARRAY_KEYS = new Set([
   "fileids",

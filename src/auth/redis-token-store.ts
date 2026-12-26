@@ -8,6 +8,101 @@ const PREFIX_TOKEN = "elnora:mcp:token:";
 const PREFIX_REFRESH = "elnora:mcp:refresh:";
 const PREFIX_VCACHE = "elnora:mcp:vcache:";
 const PREFIX_APIKEY_VCACHE = "elnora:mcp:apikey-vcache:";
+const PREFIX_REVOKED_GRANT = "elnora:mcp:revoked-grant:";
+const PREFIX_LINEAGE = "elnora:mcp:lineage:";
+
+/**
+ * Lua script for atomic conditional token record update.
+ * Refuses to update if the record was deleted or its grant family has been tombstoned as revoked.
+ * KEYS[1] = token key, KEYS[2] = revoked-grant tombstone key
+ * ARGV[1] = JSON TokenRecord, ARGV[2] = ttlSeconds
+ */
+const UPDATE_TOKEN_RECORD_IF_EXISTS_LUA = `
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[2]))
+return 1
+`;
+
+/**
+ * Lua script for atomic refresh handoff.
+ * Verifies the grant family is not revoked and the old refresh/access grant is still current,
+ * persists the replacement token record and refresh index, retires the old refresh index,
+ * and records token lineage so a concurrent revocation of old tokens still tombstones the family.
+ * Returns 1 if committed, 0 if aborted (no new tokens persisted).
+ */
+const ROTATE_GRANT_LUA = `
+if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+if redis.call('EXISTS', KEYS[3]) == 0 then return 0 end
+local ttl = tonumber(ARGV[4])
+redis.call('SET', KEYS[4], ARGV[2], 'EX', ttl)
+redis.call('SET', KEYS[5], ARGV[3], 'EX', ttl)
+redis.call('DEL', KEYS[2])
+redis.call('SET', KEYS[6], ARGV[5], 'EX', ttl)
+redis.call('SET', KEYS[7], ARGV[6], 'EX', ttl)
+return 1
+`;
+
+/**
+ * Lua script for atomic token revocation across access tokens, refresh tokens, and recently rotated
+ * lineage tokens. Tombstones the shared grant family before removing active keys so no concurrent
+ * refresh handoff can leave replacement tokens alive.
+ */
+const REVOKE_TOKEN_LUA = `
+local clientId = ARGV[1]
+local ttl = tonumber(ARGV[2])
+local token = ARGV[3]
+local prefixToken = ARGV[4]
+local prefixRefresh = ARGV[5]
+local prefixVcache = ARGV[6]
+local prefixRevoked = ARGV[7]
+
+local raw = redis.call('GET', KEYS[1])
+if raw then
+  local rec = cjson.decode(raw)
+  if rec.clientId == clientId then
+    local grantId = (type(rec.grantId) == 'string' and rec.grantId ~= '') and rec.grantId or token
+    redis.call('SET', prefixRevoked .. grantId, '1', 'EX', ttl)
+    if type(rec.refreshToken) == 'string' and rec.refreshToken ~= '' then
+      redis.call('DEL', prefixRefresh .. rec.refreshToken)
+    end
+    redis.call('DEL', KEYS[1])
+    redis.call('DEL', prefixVcache .. token)
+    return 'access'
+  end
+  return nil
+end
+
+local accessKey = redis.call('GET', KEYS[2])
+if accessKey then
+  local rawRec = redis.call('GET', prefixToken .. accessKey)
+  if rawRec then
+    local rec = cjson.decode(rawRec)
+    if rec.clientId == clientId then
+      local grantId = (type(rec.grantId) == 'string' and rec.grantId ~= '') and rec.grantId or accessKey
+      redis.call('SET', prefixRevoked .. grantId, '1', 'EX', ttl)
+      redis.call('DEL', KEYS[2])
+      redis.call('DEL', prefixToken .. accessKey)
+      redis.call('DEL', prefixVcache .. accessKey)
+      return 'refresh'
+    end
+    return nil
+  end
+end
+
+local rawLineage = redis.call('GET', KEYS[3])
+if rawLineage then
+  local lineage = cjson.decode(rawLineage)
+  if lineage.clientId == clientId and type(lineage.grantId) == 'string' and lineage.grantId ~= '' then
+    redis.call('SET', prefixRevoked .. lineage.grantId, '1', 'EX', ttl)
+    redis.call('DEL', KEYS[3])
+    return (type(lineage.tokenType) == 'string' and lineage.tokenType ~= '') and lineage.tokenType or 'refresh'
+  end
+end
+
+return nil
+`;
 
 /**
  * Lua script for atomic session update (read-modify-write).
@@ -37,11 +132,13 @@ return 1
  * Persists tokens across server restarts via Redis.
  *
  * Key layout:
- * - elnora:mcp:session:{authCode}       → JSON AuthorizationSession (5 min TTL)
- * - elnora:mcp:token:{accessToken}      → JSON TokenRecord (30 day TTL)
- * - elnora:mcp:refresh:{refreshToken}   → accessToken (30 day TTL)
- * - elnora:mcp:vcache:{accessToken}     → epoch seconds (30 sec TTL)
- * - elnora:mcp:apikey-vcache:{keyHash}  → JSON validated identity/scopes (90 sec TTL)
+ * - elnora:mcp:session:{authCode}        → JSON AuthorizationSession (5 min TTL)
+ * - elnora:mcp:token:{accessToken}       → JSON TokenRecord (30 day TTL)
+ * - elnora:mcp:refresh:{refreshToken}    → accessToken (30 day TTL)
+ * - elnora:mcp:revoked-grant:{grantId}   → "1" revocation tombstone (30 day TTL)
+ * - elnora:mcp:lineage:{oldToken}        → JSON { grantId, clientId, tokenType } (30 day TTL)
+ * - elnora:mcp:vcache:{accessToken}      → epoch seconds (30 sec TTL)
+ * - elnora:mcp:apikey-vcache:{keyHash}   → JSON validated identity/scopes (90 sec TTL)
  *
  * Tokens used as key suffixes are base64url-encoded crypto.randomBytes(32).
  * Redis is in a private VPC with TLS + password auth; key enumeration
@@ -101,8 +198,17 @@ export class RedisTokenStore implements TokenStore {
   }
 
   async updateTokenRecordIfExists(accessToken: string, record: TokenRecord, ttlSeconds: number): Promise<boolean> {
-    const res = await this.redis.set(`${PREFIX_TOKEN}${accessToken}`, JSON.stringify(record), "EX", ttlSeconds, "XX");
-    return res === "OK";
+    const grantId = record.grantId ?? accessToken;
+    const result = await this.redis.call(
+      "EVAL",
+      UPDATE_TOKEN_RECORD_IF_EXISTS_LUA,
+      "2",
+      `${PREFIX_TOKEN}${accessToken}`,
+      `${PREFIX_REVOKED_GRANT}${grantId}`,
+      JSON.stringify(record),
+      String(ttlSeconds),
+    );
+    return Number(result) === 1;
   }
 
   async deleteTokenRecord(accessToken: string): Promise<void> {
@@ -121,6 +227,70 @@ export class RedisTokenStore implements TokenStore {
 
   async deleteRefreshIndex(refreshToken: string): Promise<void> {
     await this.redis.del(`${PREFIX_REFRESH}${refreshToken}`);
+  }
+
+  // --- Grant family revocation & atomic rotation ---
+  async markGrantRevoked(grantId: string, ttlSeconds: number): Promise<void> {
+    await this.redis.set(`${PREFIX_REVOKED_GRANT}${grantId}`, "1", "EX", ttlSeconds);
+  }
+
+  async isGrantRevoked(grantId: string): Promise<boolean> {
+    const exists = await this.redis.exists(`${PREFIX_REVOKED_GRANT}${grantId}`);
+    return exists === 1;
+  }
+
+  async rotateGrantAtomically(
+    oldAccessToken: string,
+    oldRefreshToken: string,
+    grantId: string,
+    newRecord: TokenRecord,
+    ttlSeconds: number,
+  ): Promise<boolean> {
+    const result = await this.redis.call(
+      "EVAL",
+      ROTATE_GRANT_LUA,
+      "7",
+      `${PREFIX_REVOKED_GRANT}${grantId}`,
+      `${PREFIX_REFRESH}${oldRefreshToken}`,
+      `${PREFIX_TOKEN}${oldAccessToken}`,
+      `${PREFIX_TOKEN}${newRecord.accessToken}`,
+      `${PREFIX_REFRESH}${newRecord.refreshToken}`,
+      `${PREFIX_LINEAGE}${oldAccessToken}`,
+      `${PREFIX_LINEAGE}${oldRefreshToken}`,
+      oldAccessToken,
+      JSON.stringify(newRecord),
+      newRecord.accessToken,
+      String(ttlSeconds),
+      JSON.stringify({ grantId, clientId: newRecord.clientId, tokenType: "access" }),
+      JSON.stringify({ grantId, clientId: newRecord.clientId, tokenType: "refresh" }),
+    );
+    return Number(result) === 1;
+  }
+
+  async revokeTokenAtomically(
+    token: string,
+    clientId: string,
+    tombstoneTtlSeconds: number,
+  ): Promise<"access" | "refresh" | null> {
+    const result = await this.redis.call(
+      "EVAL",
+      REVOKE_TOKEN_LUA,
+      "3",
+      `${PREFIX_TOKEN}${token}`,
+      `${PREFIX_REFRESH}${token}`,
+      `${PREFIX_LINEAGE}${token}`,
+      clientId,
+      String(tombstoneTtlSeconds),
+      token,
+      PREFIX_TOKEN,
+      PREFIX_REFRESH,
+      PREFIX_VCACHE,
+      PREFIX_REVOKED_GRANT,
+    );
+    if (result === "access" || result === "refresh") {
+      return result;
+    }
+    return null;
   }
 
   // --- Validation cache ---

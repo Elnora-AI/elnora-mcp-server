@@ -114,6 +114,25 @@ describe("logToolInvocation", () => {
 
     spy.mockRestore();
   });
+
+  it("redacts free-text export audit reason so it never appears in stderr logs", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    logToolInvocation("elnora_orgs_export", {
+      action: "request",
+      orgId: "d1ff6d88-f3e6-465e-b1d6-89cd840b1dc5",
+      reason: "confidential patient review",
+    }, "test-client", { success: true, durationMs: 8 });
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    const rawLine = spy.mock.calls[0][0] as string;
+    const logged = JSON.parse(rawLine);
+    expect(logged.params.reason).toBe("[REDACTED]");
+    expect(logged.params.action).toBe("request");
+    expect(rawLine).not.toContain("confidential patient review");
+
+    spy.mockRestore();
+  });
 });
 
 describe("logAuthEvent", () => {

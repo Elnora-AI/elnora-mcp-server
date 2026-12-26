@@ -3,6 +3,7 @@ import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelconte
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
+import crypto from "node:crypto";
 import express, { Request, Response, NextFunction } from "express";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { ElnoraConfig } from "./types.js";
@@ -17,6 +18,41 @@ import { resolveApiKeyFromHeaders } from "./auth/api-key-header.js";
 import { validateApiKey } from "./auth/validate-api-key.js";
 import { authzBindingCookieName, readSingleCookie, bindingCookieOptions } from "./auth/authz-binding.js";
 import { renderConsentErrorPage, CONSENT_CSP } from "./auth/consent-page.js";
+
+/**
+ * Derive a tenant-isolated post-auth rate-limit bucket key for `/mcp` requests.
+ * Never falls back to raw `clientId` alone, because multiple unrelated tenants
+ * can share a single public or hosted OAuth client application.
+ */
+export function derivePostAuthRateLimitKey(
+  req: Pick<Request, "auth" | "ip" | "socket">,
+  hmacSecret: string,
+): string {
+  const organizationId = req.auth?.extra?.organizationId;
+  if (typeof organizationId === "string" && organizationId) {
+    return `org:${organizationId}`;
+  }
+  const userId = req.auth?.extra?.userId;
+  if (typeof userId === "string" && userId) {
+    return `user:${userId}`;
+  }
+  const clientId = req.auth?.clientId || "unauthenticated";
+  const grantId = req.auth?.extra?.grantId;
+  if (typeof grantId === "string" && grantId) {
+    return `grant:${clientId}:${grantId}`;
+  }
+  const token = req.auth?.token;
+  if (typeof token === "string" && token) {
+    const tokenHash = crypto
+      .createHmac("sha256", hmacSecret)
+      .update(token)
+      .digest("hex")
+      .slice(0, 32);
+    return `token:${clientId}:${tokenHash}`;
+  }
+  const ipKey = ipKeyGenerator(req.ip || req.socket?.remoteAddress || "unresolved");
+  return `client:${clientId}:${ipKey}`;
+}
 
 /**
  * Build the Express app with all middleware and routes. Lifecycle (store connection, listen,
@@ -227,6 +263,7 @@ export function createApp(
       scopes: result.scopes,
       extra: {
         isApiKeyAuth: true,
+        userId: result.userId,
         ...(result.organizationId ? { organizationId: result.organizationId } : {}),
       },
     } satisfies AuthInfo;
@@ -252,17 +289,14 @@ export function createApp(
 
   // Post-auth per-principal limiter. This deliberately runs only after authentication:
   // unauthenticated traffic is governed by the pre-auth per-IP limiter above, while valid
-  // credentials get a stable user/org bucket that cannot be reset by rotating tokens.
+  // credentials get a tenant-isolated bucket (org → user → grant family → hashed token → client+IP)
+  // so unrelated tenants sharing an OAuth client_id can never exhaust each other's quota.
   const mcpPostAuthLimiter = rateLimit({
     windowMs: 60_000,
     limit: 150,
     standardHeaders: "draft-7",
     legacyHeaders: false,
-    keyGenerator: (req) => {
-      const organizationId = req.auth?.extra?.organizationId;
-      if (typeof organizationId === "string" && organizationId) return `org:${organizationId}`;
-      return `client:${req.auth?.clientId ?? "unauthenticated"}`;
-    },
+    keyGenerator: (req) => derivePostAuthRateLimitKey(req, config.mcpServiceKey),
     message: { error: "rate_limit_exceeded", error_description: "Too many requests. Please retry later." },
   });
 

@@ -142,6 +142,49 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
     });
   });
 
+  describe("grant family revocation and atomic rotation", () => {
+    it("atomically rotates a live grant and tombstones rotated tokens on revocation", async () => {
+      const grantId = "grant-family-1";
+      const oldRecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "old-access", refreshToken: "old-refresh" };
+      const newRecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "new-access", refreshToken: "new-refresh" };
+      await store.setTokenRecord(oldRecord.accessToken, oldRecord, 86400);
+      await store.setRefreshIndex(oldRecord.refreshToken, oldRecord.accessToken, 86400);
+
+      const rotated = await store.rotateGrantAtomically(oldRecord.accessToken, oldRecord.refreshToken, grantId, newRecord, 86400);
+      expect(rotated).toBe(true);
+      expect(await store.getRefreshIndex(oldRecord.refreshToken)).toBeUndefined();
+      expect(await store.getRefreshIndex(newRecord.refreshToken)).toBe(newRecord.accessToken);
+      expect(await store.getTokenRecord(newRecord.accessToken)).toEqual(newRecord);
+
+      // Revoking the already-rotated old refresh token tombstones the shared grant family via lineage.
+      const revoked = await store.revokeTokenAtomically(oldRecord.refreshToken, oldRecord.clientId, 86400);
+      expect(revoked).toBe("refresh");
+      expect(await store.isGrantRevoked(grantId)).toBe(true);
+
+      // Subsequent updates/rotations against the tombstoned grant family are rejected atomically.
+      expect(await store.updateTokenRecordIfExists(newRecord.accessToken, newRecord, 86400)).toBe(false);
+      const secondRecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "third-access", refreshToken: "third-refresh" };
+      expect(await store.rotateGrantAtomically(newRecord.accessToken, newRecord.refreshToken, grantId, secondRecord, 86400)).toBe(false);
+      expect(await store.getTokenRecord(secondRecord.accessToken)).toBeUndefined();
+    });
+
+    it("refuses atomic rotation when the grant was revoked concurrently", async () => {
+      const grantId = "grant-family-2";
+      const oldRecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "old-access-2", refreshToken: "old-refresh-2" };
+      const newRecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "new-access-2", refreshToken: "new-refresh-2" };
+      await store.setTokenRecord(oldRecord.accessToken, oldRecord, 86400);
+      await store.setRefreshIndex(oldRecord.refreshToken, oldRecord.accessToken, 86400);
+
+      expect(await store.revokeTokenAtomically(oldRecord.accessToken, "wrong-client", 86400)).toBeNull();
+      expect(await store.revokeTokenAtomically(oldRecord.accessToken, oldRecord.clientId, 86400)).toBe("access");
+
+      const rotated = await store.rotateGrantAtomically(oldRecord.accessToken, oldRecord.refreshToken, grantId, newRecord, 86400);
+      expect(rotated).toBe(false);
+      expect(await store.getTokenRecord(newRecord.accessToken)).toBeUndefined();
+      expect(await store.getRefreshIndex(newRecord.refreshToken)).toBeUndefined();
+    });
+  });
+
   describe("validation cache", () => {
     it("stores and retrieves a validation timestamp", async () => {
       const now = Math.floor(Date.now() / 1000);

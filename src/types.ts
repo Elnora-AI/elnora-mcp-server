@@ -62,11 +62,17 @@ export interface AuthorizationSession {
 
 /** Stored token mapping */
 export interface TokenRecord {
+  /** Shared grant family identifier preserved across refresh rotations for atomic revocation. */
+  grantId?: string;
   accessToken: string;
   refreshToken: string;
   platformToken: string;
   platformRefreshToken?: string;
   clientId: string;
+  /** Platform user identifier (populated when returned by Platform token endpoints). */
+  userId?: string;
+  /** Platform organization identifier (populated when returned by Platform token endpoints). */
+  organizationId?: string;
   scopes: string[];
   resource?: string;
   expiresAt: number;

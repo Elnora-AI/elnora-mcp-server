@@ -9,6 +9,7 @@ function makeServerWithSpyClient() {
   const client = {
     get: vi.fn().mockResolvedValue({}),
     getWithHeaders: vi.fn().mockResolvedValue({ data: [], headers: { "x-total-count": "0", "x-truncated": "false" } }),
+    sendMessage: vi.fn().mockResolvedValue({}),
     post: vi.fn().mockResolvedValue({}),
     put: vi.fn().mockResolvedValue({}),
     patch: vi.fn().mockResolvedValue({}),
@@ -18,7 +19,7 @@ function makeServerWithSpyClient() {
   const server = createElnoraServer(() => ctx);
   const tools = (
     server as unknown as {
-      _registeredTools: Record<string, { handler: (args: unknown, extra: unknown) => Promise<unknown> }>;
+      _registeredTools: Record<string, { inputSchema?: { shape?: Record<string, unknown> }; handler: (args: unknown, extra: unknown) => Promise<unknown> }>;
     }
   )._registeredTools;
   const invoke = (name: string, args: Record<string, unknown>) => tools[name].handler(args, {});
@@ -45,6 +46,20 @@ describe("retired project tools are removed", () => {
     for (const name of RETIRED_TOOLS) {
       expect(tools[name], `Retired tool ${name} must not be registered`).toBeUndefined();
     }
+  });
+
+  it("omits retired projectId/project parameters from search and protocol generation tools", async () => {
+    const { client, invoke, tools } = makeServerWithSpyClient();
+
+    expect(tools["elnora_search_fileContent"].inputSchema?.shape).not.toHaveProperty("projectId");
+    await invoke("elnora_search_fileContent", { query: "PCR buffer", page: 1, pageSize: 25 });
+    expect(client.get).toHaveBeenCalledWith("/search/file-content", { q: "PCR buffer", page: 1, pageSize: 25 });
+
+    expect(tools["elnora_protocols_generate"].inputSchema?.shape).not.toHaveProperty("project");
+    expect(tools["elnora_protocols_generate"].inputSchema?.shape).not.toHaveProperty("projectId");
+    vi.mocked(client.post).mockResolvedValueOnce({ id: "task-123" });
+    await invoke("elnora_protocols_generate", { description: "HEK 293 cell passage protocol", title: "HEK 293" });
+    expect(client.post).toHaveBeenCalledWith("/tasks", { title: "HEK 293" });
   });
 });
 

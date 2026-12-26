@@ -25,18 +25,16 @@ export function registerProtocolTools(
       inputSchema: {
         description: z.string().min(10).max(5000).describe("Protocol description"),
         title: z.string().max(200).optional().describe("Task title (defaults to first 100 chars of description)"),
-        project: z.string().uuid().optional().describe("Project UUID to associate with"),
 
         ...OUTPUT_OPTIONS_SCHEMA,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    withGuard("elnora_protocols_generate", getContext, async ({ description, title, project }) => {
+    withGuard("elnora_protocols_generate", getContext, async ({ description, title }) => {
       try {
         const client = getClient();
         const ctx = getContext();
         const body: Record<string, unknown> = { title: title || description.slice(0, 100) };
-        if (project) body.projectId = project;
         const task = await client.post<{ id: string }>("/tasks", body);
         if (!task?.id) {
           return { content: [{ type: "text" as const, text: "Error: Task creation returned no ID." }], isError: true };
