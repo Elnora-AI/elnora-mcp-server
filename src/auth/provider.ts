@@ -451,7 +451,8 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     resource?: URL,
   ): Promise<OAuthTokens> {
     // One refresh of a token at a time: a second one would spend the platform refresh token the first hands out.
-    if (!(await this.store.lockRefresh(refreshToken, REFRESH_LOCK_SECONDS))) {
+    const lockId = await this.store.lockRefresh(refreshToken, REFRESH_LOCK_SECONDS);
+    if (!lockId) {
       logAuthEvent("refresh_already_in_progress", client.client_id);
       // Not a ServerError: the MCP client library answers that one with a new browser sign-in.
       throw new TemporarilyUnavailableError("Token refresh already in progress, please retry");
@@ -459,7 +460,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     try {
       return await this.refreshGrant(client, refreshToken, scopes, resource);
     } finally {
-      await this.store.unlockRefresh(refreshToken).catch(() => undefined);
+      await this.store.unlockRefresh(refreshToken, lockId).catch(() => undefined);
     }
   }
 
@@ -532,14 +533,14 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     const requestedAt = Date.now();
     const renewal = await this.renewPlatformTokens(record.platformRefreshToken, client.client_id, "refresh");
     if (renewal.kind === "unavailable") {
-      throw new ServerError("Platform token refresh unavailable, please retry");
+      throw new TemporarilyUnavailableError("Platform token refresh unavailable, please retry");
     }
     if (renewal.kind === "rejected") {
       // Another request (e.g. on another server instance) may have renewed this grant meanwhile with the same
       // single-use token. Then the grant is alive and a retry will succeed.
       if (await this.renewedConcurrently(accessTokenKey, record.platformRefreshToken, renewal.reason)) {
         logAuthEvent("platform_token_renewed_concurrently", client.client_id, { path: "refresh" });
-        throw new ServerError("Platform token refresh unavailable, please retry");
+        throw new TemporarilyUnavailableError("Platform token refresh unavailable, please retry");
       }
       await this.revokeRejectedGrant(
         accessTokenKey,
@@ -602,7 +603,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       } else if (await this.grantStillCurrent(accessTokenKey, refreshToken, grantId)) {
         // A slow store outlived this request's claim, and nobody else took the grant: it is alive, so a retry succeeds.
         logAuthEvent("refresh_handoff_incomplete", client.client_id);
-        throw new ServerError("Token refresh unavailable, please retry");
+        throw new TemporarilyUnavailableError("Token refresh unavailable, please retry");
       }
       logAuthEvent("refresh_token_rejected", client.client_id, { reason: "revoked_during_refresh_handoff" });
       throw new InvalidGrantError("Refresh token is no longer valid");
@@ -871,57 +872,73 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
 
   private async doRenewInPlace(token: string, record: TokenRecord): Promise<AuthInfo> {
     const grantId = record.grantId ?? token;
-    if (record.platformRefreshToken) {
-      const renewal = await this.renewPlatformTokens(record.platformRefreshToken, record.clientId, "in_place");
-      if (renewal.kind === "unavailable") {
-        throw new ServerError("Platform token refresh unavailable, please retry");
-      }
-      if (renewal.kind === "renewed") {
-        const updatedRecord: TokenRecord = {
-          ...record,
-          grantId,
-          platformToken: renewal.accessToken,
-          platformRefreshToken: renewal.refreshToken,
-        };
-        const persisted = await this.store.updateTokenRecordIfExists(token, updatedRecord, REFRESH_TOKEN_TTL_SECONDS);
-        if (!persisted || (record.refreshToken && !(await this.grantStillCurrent(token, record.refreshToken, grantId)))) {
-          if (await this.store.isGrantRevoked(grantId)) {
-            await Promise.allSettled([
-              this.store.deleteTokenRecord(token),
-              this.store.deleteValidationCache(token),
-            ]);
-          }
-          logAuthEvent("platform_token_refresh_discarded_revoked", record.clientId);
-          throw new InvalidTokenError("Access token has been revoked");
-        }
-        logAuthEvent("platform_token_refreshed", record.clientId);
-        // Not cached: a renewal does not name the user or scopes, so the next request validates the new token.
-        return this.authInfo(token, updatedRecord);
-      }
-      // A refresh of this grant may have renewed it meanwhile with the same single-use token
-      const current = await this.renewedConcurrently(token, record.platformRefreshToken, renewal.reason);
-      if (current) {
-        logAuthEvent("platform_token_renewed_concurrently", record.clientId, { path: "in_place" });
-        return this.authInfo(token, current);
-      }
-    }
-    // A refresh that still runs may have spent the platform refresh token: then the grant is alive.
-    if (!(await this.store.lockRefresh(record.refreshToken, REFRESH_LOCK_SECONDS))) {
-      throw new InvalidTokenError("Access token is being refreshed");
-    }
+    // Record an active in-place renewal lease on grant-state:{grantId} so a losing concurrent
+    // instance cannot tombstone the grant family before our update persists.
+    const inPlaceClaimId = await this.store.beginInPlaceRenewal(grantId, REFRESH_LOCK_SECONDS).catch(() => null);
     try {
-      await this.revokeRejectedGrant(
-        token,
-        record.refreshToken,
-        grantId,
-        record.clientId,
-        record.platformRefreshToken,
-      );
+      if (record.platformRefreshToken) {
+        const renewal = await this.renewPlatformTokens(record.platformRefreshToken, record.clientId, "in_place");
+        if (renewal.kind === "unavailable") {
+          throw new ServerError("Platform token refresh unavailable, please retry");
+        }
+        if (renewal.kind === "renewed") {
+          const updatedRecord: TokenRecord = {
+            ...record,
+            grantId,
+            platformToken: renewal.accessToken,
+            platformRefreshToken: renewal.refreshToken,
+          };
+          const persisted = await this.store.updateTokenRecordIfExists(
+            token,
+            updatedRecord,
+            REFRESH_TOKEN_TTL_SECONDS,
+            inPlaceClaimId ?? undefined,
+          );
+          if (!persisted || (record.refreshToken && !(await this.grantStillCurrent(token, record.refreshToken, grantId)))) {
+            if (await this.store.isGrantRevoked(grantId)) {
+              await Promise.allSettled([
+                this.store.deleteTokenRecord(token),
+                this.store.deleteValidationCache(token),
+              ]);
+            }
+            logAuthEvent("platform_token_refresh_discarded_revoked", record.clientId);
+            throw new InvalidTokenError("Access token has been revoked");
+          }
+          logAuthEvent("platform_token_refreshed", record.clientId);
+          // Not cached: a renewal does not name the user or scopes, so the next request validates the new token.
+          return this.authInfo(token, updatedRecord);
+        }
+        // A refresh of this grant may have renewed it meanwhile with the same single-use token
+        const current = await this.renewedConcurrently(token, record.platformRefreshToken, renewal.reason);
+        if (current) {
+          logAuthEvent("platform_token_renewed_concurrently", record.clientId, { path: "in_place" });
+          return this.authInfo(token, current);
+        }
+      }
+      // A refresh that still runs may have spent the platform refresh token: then the grant is alive.
+      const lockId = await this.store.lockRefresh(record.refreshToken, REFRESH_LOCK_SECONDS);
+      if (!lockId) {
+        throw new InvalidTokenError("Access token is being refreshed");
+      }
+      try {
+        await this.revokeRejectedGrant(
+          token,
+          record.refreshToken,
+          grantId,
+          record.clientId,
+          record.platformRefreshToken,
+          inPlaceClaimId ?? undefined,
+        );
+      } finally {
+        await this.store.unlockRefresh(record.refreshToken, lockId).catch(() => undefined);
+      }
+      logAuthEvent("refresh_platform_token_revoked", record.clientId, { path: "in_place" });
+      throw new InvalidTokenError("Underlying platform token revoked");
     } finally {
-      await this.store.unlockRefresh(record.refreshToken).catch(() => undefined);
+      if (inPlaceClaimId) {
+        await this.store.endInPlaceRenewal(grantId, inPlaceClaimId).catch(() => undefined);
+      }
     }
-    logAuthEvent("refresh_platform_token_revoked", record.clientId, { path: "in_place" });
-    throw new InvalidTokenError("Underlying platform token revoked");
   }
 
   /**
@@ -1000,6 +1017,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     grantId: string,
     clientId: string,
     presentedPlatformRefreshToken?: string,
+    ownInPlaceClaimId?: string,
   ): Promise<void> {
     const currentRecord = await this.store.getTokenRecord(accessToken);
     const stillSameLiveGrant =
@@ -1011,7 +1029,21 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       return;
     }
 
-    await this.store.markGrantRevoked(grantId, REFRESH_TOKEN_TTL_SECONDS);
+    // Atomically tombstone the grant family ONLY if no live rotation claim is active, no other
+    // instance's in-place renewal lease is active, and neither the access token nor the platform
+    // refresh token has advanced since we read the record.
+    const tombstoned = await this.store.markGrantRevokedIfUnrotated(
+      grantId,
+      accessToken,
+      REFRESH_TOKEN_TTL_SECONDS,
+      Date.now(),
+      presentedPlatformRefreshToken,
+      ownInPlaceClaimId,
+    );
+    if (!tombstoned) {
+      return;
+    }
+
     await this.store.revokeTokenAtomically(accessToken, clientId, REFRESH_TOKEN_TTL_SECONDS);
     await this.deleteGrant(accessToken, refreshToken);
   }

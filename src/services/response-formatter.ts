@@ -68,12 +68,25 @@ export function formatToolResult(
   return cut.length <= limit ? cut : truncatePlainText(serialized, limit); // no room for the markers
 }
 
+/** Slice `text` to at most `end` UTF-16 code units without splitting a surrogate pair. */
+function safeSlice(text: string, end: number): string {
+  let clamped = Math.max(0, Math.min(end, text.length));
+  if (clamped > 0 && text.charCodeAt(clamped - 1) >= 0xd800 && text.charCodeAt(clamped - 1) <= 0xdbff) {
+    clamped -= 1;
+  }
+  return text.slice(0, clamped);
+}
+
 /** Cut plain text to `limit` characters, the notice at its end included. */
 function truncatePlainText(text: string, limit: number): string {
   if (text.length <= limit) return text;
   const notice = (omitted: number) => `\n...[truncated ${omitted} chars]`;
   const keep = limit - notice(text.length).length;
-  return keep > 0 ? `${text.slice(0, keep)}${notice(text.length - keep)}` : text.slice(0, limit);
+  if (keep > 0) {
+    const prefix = safeSlice(text, keep);
+    return `${prefix}${notice(text.length - prefix.length)}`;
+  }
+  return safeSlice(text, limit);
 }
 
 /**
@@ -170,7 +183,8 @@ function leadingText(text: string, budget: number): string {
   let kept = text;
   // More than one round when escaped characters are not spread evenly.
   for (let size = JSON.stringify(kept).length; size > budget && kept; size = JSON.stringify(kept).length) {
-    kept = kept.slice(0, Math.floor((kept.length * Math.max(budget, 0)) / size));
+    const end = Math.floor((kept.length * Math.max(budget, 0)) / size);
+    kept = safeSlice(kept, end);
   }
   return kept;
 }

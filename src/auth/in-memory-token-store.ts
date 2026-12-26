@@ -1,5 +1,22 @@
+import crypto from "node:crypto";
 import { AuthorizationSession, CachedApiKeyValidationResult, ApiKeyValidationResult, TokenRecord, TokenValidation } from "../types.js";
 import { TokenStore } from "./token-store.js";
+
+interface InMemoryGrantState {
+  revoked?: boolean;
+  activeClaimId?: string;
+  activeClaimExpiresAt?: number;
+  currentAccessToken?: string;
+  platformRefreshHash?: string;
+  inPlaceOwners?: Record<string, number>;
+}
+
+const IN_MEMORY_CLAIM_LEASE_MS = 15_000;
+
+function hashPlatformRefreshToken(token: string | undefined): string | undefined {
+  if (!token) return undefined;
+  return crypto.createHash("sha256").update(token).digest("base64url");
+}
 
 /**
  * In-memory TokenStore backed by Maps with setTimeout-based TTL.
@@ -11,8 +28,8 @@ export class InMemoryTokenStore implements TokenStore {
   private refreshIndex = new Map<string, string>();
   private validationCache = new Map<string, TokenValidation>();
   private apiKeyValidations = new Map<string, CachedApiKeyValidationResult | null>();
-  private refreshLocks = new Set<string>();
-  private revokedGrants = new Set<string>();
+  private refreshLocks = new Map<string, string>();
+  private grantStates = new Map<string, InMemoryGrantState>();
   private grantLineage = new Map<string, { grantId: string; clientId: string; tokenType: "access" | "refresh" }>();
 
   /** Schedule a TTL cleanup safely even when ttlSeconds exceeds the 32-bit setTimeout cap (~24.8 days). */
@@ -26,6 +43,15 @@ export class InMemoryTokenStore implements TokenStore {
         setTimeout(cleanup, totalMs - MAX_TIMEOUT).unref();
       }, MAX_TIMEOUT).unref();
     }
+  }
+
+  private setGrantState(grantId: string, state: InMemoryGrantState, ttlSeconds: number): void {
+    this.grantStates.set(grantId, state);
+    this.scheduleCleanup(() => {
+      if (this.grantStates.get(grantId) === state) {
+        this.grantStates.delete(grantId);
+      }
+    }, ttlSeconds);
   }
 
   // --- Sessions ---
@@ -56,6 +82,18 @@ export class InMemoryTokenStore implements TokenStore {
 
   async setTokenRecord(accessToken: string, record: TokenRecord, ttlSeconds: number): Promise<void> {
     this.tokenRecords.set(accessToken, record);
+    const grantId = record.grantId ?? accessToken;
+    if (!this.grantStates.has(grantId)) {
+      const platformRefreshHash = hashPlatformRefreshToken(record.platformRefreshToken);
+      this.setGrantState(
+        grantId,
+        {
+          currentAccessToken: accessToken,
+          ...(platformRefreshHash ? { platformRefreshHash } : {}),
+        },
+        ttlSeconds,
+      );
+    }
     // 30-day TTL (2,592,000,000 ms) exceeds the 32-bit setTimeout limit (~24.8 days).
     // Chain two timers: first fires at the safe max, second fires for the remainder.
     const totalMs = ttlSeconds * 1000;
@@ -70,12 +108,45 @@ export class InMemoryTokenStore implements TokenStore {
     }
   }
 
-  async updateTokenRecordIfExists(accessToken: string, record: TokenRecord, ttlSeconds: number): Promise<boolean> {
+  async updateTokenRecordIfExists(
+    accessToken: string,
+    record: TokenRecord,
+    ttlSeconds: number,
+    ownInPlaceClaimId?: string,
+  ): Promise<boolean> {
     const grantId = record.grantId ?? accessToken;
-    if (this.revokedGrants.has(grantId) || !this.tokenRecords.has(accessToken)) {
+    if (this.grantStates.get(grantId)?.revoked === true || !this.tokenRecords.has(accessToken)) {
       return false;
     }
     await this.setTokenRecord(accessToken, record, ttlSeconds);
+    const currentState = this.grantStates.get(grantId);
+    if (currentState?.revoked === true) {
+      this.tokenRecords.delete(accessToken);
+      this.validationCache.delete(accessToken);
+      return false;
+    }
+    const platformRefreshHash = hashPlatformRefreshToken(record.platformRefreshToken);
+    if (!currentState || !currentState.currentAccessToken || currentState.currentAccessToken === accessToken) {
+      const nextState: InMemoryGrantState = {
+        ...(currentState ?? {}),
+        currentAccessToken: accessToken,
+      };
+      if (platformRefreshHash) {
+        nextState.platformRefreshHash = platformRefreshHash;
+      } else {
+        delete nextState.platformRefreshHash;
+      }
+      if (ownInPlaceClaimId && nextState.inPlaceOwners) {
+        const remaining = { ...nextState.inPlaceOwners };
+        delete remaining[ownInPlaceClaimId];
+        if (Object.keys(remaining).length === 0) {
+          delete nextState.inPlaceOwners;
+        } else {
+          nextState.inPlaceOwners = remaining;
+        }
+      }
+      this.setGrantState(grantId, nextState, ttlSeconds);
+    }
     return true;
   }
 
@@ -97,25 +168,107 @@ export class InMemoryTokenStore implements TokenStore {
     this.refreshIndex.delete(refreshToken);
   }
 
-  async lockRefresh(refreshToken: string, ttlSeconds: number): Promise<boolean> {
-    if (this.refreshLocks.has(refreshToken)) return false;
-    this.refreshLocks.add(refreshToken);
-    this.scheduleCleanup(() => this.refreshLocks.delete(refreshToken), ttlSeconds);
-    return true;
+  async lockRefresh(refreshToken: string, ttlSeconds: number): Promise<string | null> {
+    if (this.refreshLocks.has(refreshToken)) return null;
+    const lockId = crypto.randomUUID();
+    this.refreshLocks.set(refreshToken, lockId);
+    this.scheduleCleanup(() => {
+      if (this.refreshLocks.get(refreshToken) === lockId) {
+        this.refreshLocks.delete(refreshToken);
+      }
+    }, ttlSeconds);
+    return lockId;
   }
 
-  async unlockRefresh(refreshToken: string): Promise<void> {
-    this.refreshLocks.delete(refreshToken);
+  async unlockRefresh(refreshToken: string, lockId: string): Promise<void> {
+    if (this.refreshLocks.get(refreshToken) === lockId) {
+      this.refreshLocks.delete(refreshToken);
+    }
+  }
+
+  async beginInPlaceRenewal(grantId: string, ttlSeconds: number): Promise<string | null> {
+    const nowMs = Date.now();
+    const state = this.grantStates.get(grantId);
+    if (state?.revoked === true) {
+      return null;
+    }
+    const claimId = crypto.randomUUID();
+    const activeOwners: Record<string, number> = {};
+    for (const [id, exp] of Object.entries(state?.inPlaceOwners ?? {})) {
+      if (nowMs < exp) {
+        activeOwners[id] = exp;
+      }
+    }
+    activeOwners[claimId] = nowMs + ttlSeconds * 1000;
+    const nextState: InMemoryGrantState = {
+      ...(state ?? {}),
+      inPlaceOwners: activeOwners,
+    };
+    this.setGrantState(grantId, nextState, Math.max(ttlSeconds, 86400));
+    return claimId;
+  }
+
+  async endInPlaceRenewal(grantId: string, claimId: string): Promise<void> {
+    const state = this.grantStates.get(grantId);
+    if (!state || state.revoked === true || !state.inPlaceOwners || !(claimId in state.inPlaceOwners)) {
+      return;
+    }
+    const remaining = { ...state.inPlaceOwners };
+    delete remaining[claimId];
+    const nextState: InMemoryGrantState = { ...state };
+    if (Object.keys(remaining).length === 0) {
+      delete nextState.inPlaceOwners;
+    } else {
+      nextState.inPlaceOwners = remaining;
+    }
+    if (Object.keys(nextState).length === 0) {
+      this.grantStates.delete(grantId);
+    } else {
+      this.grantStates.set(grantId, nextState);
+    }
   }
 
   // --- Grant family revocation & atomic rotation ---
   async markGrantRevoked(grantId: string, ttlSeconds: number): Promise<void> {
-    this.revokedGrants.add(grantId);
-    this.scheduleCleanup(() => this.revokedGrants.delete(grantId), ttlSeconds);
+    this.setGrantState(grantId, { revoked: true }, ttlSeconds);
+  }
+
+  async markGrantRevokedIfUnrotated(
+    grantId: string,
+    expectedOldAccessToken: string,
+    ttlSeconds: number,
+    nowMs = Date.now(),
+    expectedPlatformRefreshToken?: string,
+    ownInPlaceClaimId?: string,
+  ): Promise<boolean> {
+    const state = this.grantStates.get(grantId);
+    if (state?.revoked === true) {
+      this.setGrantState(grantId, { revoked: true }, ttlSeconds);
+      return true;
+    }
+    if (state?.activeClaimId) {
+      if (typeof state.activeClaimExpiresAt !== "number" || nowMs < state.activeClaimExpiresAt) {
+        return false;
+      }
+    }
+    for (const [id, exp] of Object.entries(state?.inPlaceOwners ?? {})) {
+      if (id !== ownInPlaceClaimId && nowMs < exp) {
+        return false;
+      }
+    }
+    if (state?.currentAccessToken && state.currentAccessToken !== expectedOldAccessToken) {
+      return false;
+    }
+    const expectedHash = hashPlatformRefreshToken(expectedPlatformRefreshToken);
+    if (expectedHash && state?.platformRefreshHash && state.platformRefreshHash !== expectedHash) {
+      return false;
+    }
+    this.setGrantState(grantId, { revoked: true }, ttlSeconds);
+    return true;
   }
 
   async isGrantRevoked(grantId: string): Promise<boolean> {
-    return this.revokedGrants.has(grantId);
+    return this.grantStates.get(grantId)?.revoked === true;
   }
 
   async rotateGrantAtomically(
@@ -125,32 +278,71 @@ export class InMemoryTokenStore implements TokenStore {
     newRecord: TokenRecord,
     ttlSeconds: number,
   ): Promise<boolean> {
+    const nowMs = Date.now();
+    const state = this.grantStates.get(grantId);
     if (
-      this.revokedGrants.has(grantId) ||
+      state?.revoked === true ||
+      (state?.activeClaimId && (typeof state.activeClaimExpiresAt !== "number" || nowMs < state.activeClaimExpiresAt)) ||
+      (state?.currentAccessToken && state.currentAccessToken !== oldAccessToken) ||
       this.refreshIndex.get(oldRefreshToken) !== oldAccessToken ||
       !this.tokenRecords.has(oldAccessToken)
     ) {
       return false;
     }
+
+    const claimId = crypto.randomBytes(16).toString("base64url");
+    const claimedState: InMemoryGrantState = {
+      ...(state ?? {}),
+      currentAccessToken: oldAccessToken,
+      activeClaimId: claimId,
+      activeClaimExpiresAt: nowMs + IN_MEMORY_CLAIM_LEASE_MS,
+    };
+    this.setGrantState(grantId, claimedState, ttlSeconds);
+
     try {
       await this.setTokenRecord(newRecord.accessToken, newRecord, ttlSeconds);
       await this.setRefreshIndex(newRecord.refreshToken, newRecord.accessToken, ttlSeconds);
     } catch (err) {
       this.tokenRecords.delete(newRecord.accessToken);
       this.refreshIndex.delete(newRecord.refreshToken);
+      const current = this.grantStates.get(grantId);
+      if (current && !current.revoked && current.activeClaimId === claimId) {
+        const restored: InMemoryGrantState = { ...current };
+        delete restored.activeClaimId;
+        delete restored.activeClaimExpiresAt;
+        this.setGrantState(grantId, restored, ttlSeconds);
+      }
       throw err;
     }
     // Re-check synchronously after awaits: if a concurrent revocation or rotation intervened,
     // purge the newly written tokens and fail closed.
+    const postState = this.grantStates.get(grantId);
     if (
-      this.revokedGrants.has(grantId) ||
+      postState?.revoked === true ||
+      postState?.activeClaimId !== claimId ||
       this.refreshIndex.get(oldRefreshToken) !== oldAccessToken ||
       !this.tokenRecords.has(oldAccessToken)
     ) {
       this.tokenRecords.delete(newRecord.accessToken);
       this.refreshIndex.delete(newRecord.refreshToken);
+      if (postState && !postState.revoked && postState.activeClaimId === claimId) {
+        const restored: InMemoryGrantState = { ...postState };
+        delete restored.activeClaimId;
+        delete restored.activeClaimExpiresAt;
+        this.setGrantState(grantId, restored, ttlSeconds);
+      }
       return false;
     }
+
+    const nextPlatformRefreshHash = hashPlatformRefreshToken(newRecord.platformRefreshToken);
+    this.setGrantState(
+      grantId,
+      {
+        currentAccessToken: newRecord.accessToken,
+        ...(nextPlatformRefreshHash ? { platformRefreshHash: nextPlatformRefreshHash } : {}),
+      },
+      ttlSeconds,
+    );
     this.refreshIndex.delete(oldRefreshToken);
     this.grantLineage.set(oldAccessToken, { grantId, clientId: newRecord.clientId, tokenType: "access" });
     this.scheduleCleanup(() => this.grantLineage.delete(oldAccessToken), ttlSeconds);
@@ -168,8 +360,7 @@ export class InMemoryTokenStore implements TokenStore {
     if (record) {
       if (record.clientId !== clientId) return null;
       const grantId = record.grantId ?? token;
-      this.revokedGrants.add(grantId);
-      this.scheduleCleanup(() => this.revokedGrants.delete(grantId), tombstoneTtlSeconds);
+      this.setGrantState(grantId, { revoked: true }, tombstoneTtlSeconds);
       this.refreshIndex.delete(record.refreshToken);
       this.tokenRecords.delete(token);
       this.validationCache.delete(token);
@@ -181,8 +372,7 @@ export class InMemoryTokenStore implements TokenStore {
       const rec = this.tokenRecords.get(accessTokenKey);
       if (!rec || rec.clientId !== clientId) return null;
       const grantId = rec.grantId ?? accessTokenKey;
-      this.revokedGrants.add(grantId);
-      this.scheduleCleanup(() => this.revokedGrants.delete(grantId), tombstoneTtlSeconds);
+      this.setGrantState(grantId, { revoked: true }, tombstoneTtlSeconds);
       this.refreshIndex.delete(token);
       this.tokenRecords.delete(accessTokenKey);
       this.validationCache.delete(accessTokenKey);
@@ -191,8 +381,7 @@ export class InMemoryTokenStore implements TokenStore {
 
     const lineage = this.grantLineage.get(token);
     if (lineage && lineage.clientId === clientId) {
-      this.revokedGrants.add(lineage.grantId);
-      this.scheduleCleanup(() => this.revokedGrants.delete(lineage.grantId), tombstoneTtlSeconds);
+      this.setGrantState(lineage.grantId, { revoked: true }, tombstoneTtlSeconds);
       this.grantLineage.delete(token);
       return lineage.tokenType;
     }

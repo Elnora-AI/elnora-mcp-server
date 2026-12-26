@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { InvalidGrantError, InvalidTokenError, ServerError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { InvalidGrantError, InvalidTokenError, ServerError, TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { RedisTokenStore, type RedisClientLike } from "../../src/auth/redis-token-store.js";
 import { ElnoraOAuthProvider } from "../../src/auth/provider.js";
 import { InMemoryClientsStore } from "../../src/auth/clients-store.js";
@@ -357,6 +357,346 @@ class ClusterEnforcingRedisMock implements RedisClientLike {
       } else {
         result = 0;
       }
+    } else if (script.includes("-- unlock_refresh")) {
+      // UNLOCK_REFRESH_LUA
+      const entry = this.getEntry(key);
+      if (entry && entry.value === argv[0]) {
+        this.data.delete(key);
+        result = 1;
+      } else {
+        result = 0;
+      }
+    } else if (script.includes("-- claim_grant_state")) {
+      // CLAIM_GRANT_STATE_LUA
+      const entry = this.getEntry(key);
+      let state: Record<string, unknown> = {};
+      if (entry) {
+        try {
+          const parsed = JSON.parse(entry.value) as Record<string, unknown>;
+          if (parsed && typeof parsed === "object") state = parsed;
+        } catch {
+          state = {};
+        }
+      }
+      const nowMs = Number(argv[4]);
+      const leaseUntil = Number(argv[2]);
+      if (state.revoked === true) {
+        result = 0;
+      } else if (state.activeClaimId === argv[1] && state.currentAccessToken === argv[0]) {
+        result = 1;
+      } else if (
+        typeof state.currentAccessToken === "string" &&
+        state.currentAccessToken !== "" &&
+        state.currentAccessToken !== argv[0]
+      ) {
+        result = 0;
+      } else if (!Number.isFinite(nowMs) || !Number.isFinite(leaseUntil)) {
+        result = 0;
+      } else if (
+        typeof state.activeClaimId === "string" &&
+        state.activeClaimId !== "" &&
+        !(argv[5] && argv[5] !== "" && state.activeClaimId === argv[5]) &&
+        (typeof state.activeClaimExpiresAt !== "number" || nowMs < state.activeClaimExpiresAt)
+      ) {
+        result = 0;
+      } else {
+        state.currentAccessToken = argv[0];
+        state.activeClaimId = argv[1];
+        state.activeClaimExpiresAt = leaseUntil;
+        this.setEntry(key, JSON.stringify(state), Number(argv[3]));
+        result = 1;
+      }
+    } else if (script.includes("-- commit_grant_state")) {
+      // COMMIT_GRANT_STATE_LUA
+      const entry = this.getEntry(key);
+      if (!entry) {
+        result = 0;
+      } else {
+        try {
+          const state = JSON.parse(entry.value) as Record<string, unknown>;
+          if (!state || typeof state !== "object" || state.revoked === true) {
+            result = 0;
+          } else if (state.lastCommittedClaimId === argv[0] && state.currentAccessToken === argv[1]) {
+            result = 1;
+          } else if (state.activeClaimId !== argv[0]) {
+            result = 0;
+          } else {
+            delete state.activeClaimId;
+            delete state.activeClaimExpiresAt;
+            delete state.inPlaceOwners;
+            state.lastCommittedClaimId = argv[0];
+            state.currentAccessToken = argv[1];
+            if (argv[2] && argv[2] !== "") {
+              state.platformRefreshHash = argv[2];
+            } else {
+              delete state.platformRefreshHash;
+            }
+            this.setEntry(key, JSON.stringify(state), Number(argv[3]));
+            result = 1;
+          }
+        } catch {
+          result = 0;
+        }
+      }
+    } else if (script.includes("-- release_grant_state_claim")) {
+      // RELEASE_GRANT_STATE_CLAIM_LUA
+      const entry = this.getEntry(key);
+      if (!entry) {
+        result = 0;
+      } else {
+        try {
+          const state = JSON.parse(entry.value) as Record<string, unknown>;
+          if (!state || typeof state !== "object" || state.revoked === true || state.activeClaimId !== argv[0]) {
+            result = 0;
+          } else {
+            delete state.activeClaimId;
+            delete state.activeClaimExpiresAt;
+            if (Object.keys(state).length === 0) {
+              this.data.delete(key);
+              result = 1;
+            } else if (entry.expiresAtMs === undefined) {
+              this.data.set(key, { value: JSON.stringify(state) });
+              result = 1;
+            } else if (entry.expiresAtMs - Date.now() > 0) {
+              this.data.set(key, { value: JSON.stringify(state), expiresAtMs: entry.expiresAtMs });
+              result = 1;
+            } else {
+              this.data.delete(key);
+              result = 0;
+            }
+          }
+        } catch {
+          result = 0;
+        }
+      }
+    } else if (script.includes("-- begin_in_place_renewal")) {
+      // BEGIN_IN_PLACE_RENEWAL_LUA
+      const entry = this.getEntry(key);
+      let state: Record<string, unknown> = {};
+      if (entry) {
+        try {
+          const parsed = JSON.parse(entry.value) as Record<string, unknown>;
+          if (parsed && typeof parsed === "object") state = parsed;
+        } catch {
+          state = {};
+        }
+      }
+      const nowMs = Number(argv[2]);
+      const expiresAtMs = Number(argv[1]);
+      if (state.revoked === true || !Number.isFinite(nowMs) || !Number.isFinite(expiresAtMs)) {
+        result = 0;
+      } else {
+        const owners: Record<string, number> = {};
+        if (state.inPlaceOwners && typeof state.inPlaceOwners === "object") {
+          for (const [id, exp] of Object.entries(state.inPlaceOwners as Record<string, unknown>)) {
+            if (typeof exp === "number" && nowMs < exp) {
+              owners[id] = exp;
+            }
+          }
+        }
+        owners[argv[0]] = expiresAtMs;
+        state.inPlaceOwners = owners;
+        if (entry && entry.expiresAtMs !== undefined && entry.expiresAtMs - Date.now() > 0) {
+          this.data.set(key, { value: JSON.stringify(state), expiresAtMs: entry.expiresAtMs });
+        } else if (entry && entry.expiresAtMs === undefined) {
+          this.data.set(key, { value: JSON.stringify(state) });
+        } else {
+          this.setEntry(key, JSON.stringify(state), Number(argv[3]));
+        }
+        result = 1;
+      }
+    } else if (script.includes("-- end_in_place_renewal")) {
+      // END_IN_PLACE_RENEWAL_LUA
+      const entry = this.getEntry(key);
+      if (!entry) {
+        result = 0;
+      } else {
+        try {
+          const state = JSON.parse(entry.value) as Record<string, unknown>;
+          const owners =
+            state?.inPlaceOwners && typeof state.inPlaceOwners === "object"
+              ? ({ ...(state.inPlaceOwners as Record<string, number>) } as Record<string, number>)
+              : undefined;
+          if (!state || typeof state !== "object" || state.revoked === true || !owners || !(argv[0] in owners)) {
+            result = 0;
+          } else {
+            delete owners[argv[0]];
+            if (Object.keys(owners).length === 0) {
+              delete state.inPlaceOwners;
+            } else {
+              state.inPlaceOwners = owners;
+            }
+            if (Object.keys(state).length === 0) {
+              this.data.delete(key);
+              result = 1;
+            } else if (entry.expiresAtMs === undefined) {
+              this.data.set(key, { value: JSON.stringify(state) });
+              result = 1;
+            } else if (entry.expiresAtMs - Date.now() > 0) {
+              this.data.set(key, { value: JSON.stringify(state), expiresAtMs: entry.expiresAtMs });
+              result = 1;
+            } else {
+              this.data.delete(key);
+              result = 0;
+            }
+          }
+        } catch {
+          result = 0;
+        }
+      }
+    } else if (script.includes("-- sync_grant_state_on_update")) {
+      // SYNC_GRANT_STATE_ON_UPDATE_LUA
+      const entry = this.getEntry(key);
+      let state: Record<string, unknown> = {};
+      if (entry) {
+        try {
+          const parsed = JSON.parse(entry.value) as Record<string, unknown>;
+          if (parsed && typeof parsed === "object") state = parsed;
+        } catch {
+          state = {};
+        }
+      }
+      if (state.revoked === true) {
+        result = 0;
+      } else {
+        if (typeof state.currentAccessToken !== "string" || state.currentAccessToken === "") {
+          state.currentAccessToken = argv[0];
+        }
+        if (state.currentAccessToken === argv[0]) {
+          if (argv[1] && argv[1] !== "") {
+            state.platformRefreshHash = argv[1];
+          } else {
+            delete state.platformRefreshHash;
+          }
+          if (argv[3] && argv[3] !== "" && state.inPlaceOwners && typeof state.inPlaceOwners === "object") {
+            const owners = { ...(state.inPlaceOwners as Record<string, number>) };
+            delete owners[argv[3]];
+            if (Object.keys(owners).length === 0) {
+              delete state.inPlaceOwners;
+            } else {
+              state.inPlaceOwners = owners;
+            }
+          }
+          this.setEntry(key, JSON.stringify(state), Number(argv[2]));
+        }
+        result = 1;
+      }
+    } else if (script.includes("-- mark_grant_revoked_if_unrotated")) {
+      // MARK_GRANT_REVOKED_IF_UNROTATED_LUA
+      const entry = this.getEntry(key);
+      let state: Record<string, unknown> = {};
+      if (entry) {
+        try {
+          const parsed = JSON.parse(entry.value) as Record<string, unknown>;
+          if (parsed && typeof parsed === "object") state = parsed;
+        } catch {
+          state = {};
+        }
+      }
+      const nowMs = Number(argv[2]);
+      const otherInPlaceActive =
+        state.inPlaceOwners && typeof state.inPlaceOwners === "object"
+          ? Object.entries(state.inPlaceOwners as Record<string, unknown>).some(
+              ([id, exp]) => id !== argv[4] && (typeof exp !== "number" || nowMs < exp),
+            )
+          : false;
+      if (state.revoked === true) {
+        this.setEntry(key, JSON.stringify({ revoked: true }), Number(argv[1]));
+        result = 1;
+      } else if (!Number.isFinite(nowMs)) {
+        result = 0;
+      } else if (
+        typeof state.activeClaimId === "string" &&
+        state.activeClaimId !== "" &&
+        (typeof state.activeClaimExpiresAt !== "number" || nowMs < state.activeClaimExpiresAt)
+      ) {
+        result = 0;
+      } else if (otherInPlaceActive) {
+        result = 0;
+      } else if (
+        typeof state.currentAccessToken === "string" &&
+        state.currentAccessToken !== "" &&
+        state.currentAccessToken !== argv[0]
+      ) {
+        result = 0;
+      } else if (
+        argv[3] &&
+        argv[3] !== "" &&
+        typeof state.platformRefreshHash === "string" &&
+        state.platformRefreshHash !== "" &&
+        state.platformRefreshHash !== argv[3]
+      ) {
+        result = 0;
+      } else {
+        this.setEntry(key, JSON.stringify({ revoked: true }), Number(argv[1]));
+        result = 1;
+      }
+    } else if (script.includes("-- set_lineage_for_claim")) {
+      // SET_LINEAGE_FOR_CLAIM_LUA
+      const leaseUntil = Number(argv[2]);
+      if (!Number.isFinite(leaseUntil)) {
+        result = 0;
+      } else {
+        const entry = this.getEntry(key);
+        let blocked = false;
+        if (entry) {
+          try {
+            const parsed = JSON.parse(entry.value) as Record<string, unknown>;
+            if (
+              parsed &&
+              typeof parsed === "object" &&
+              typeof parsed.claimId === "string" &&
+              parsed.claimId !== "" &&
+              parsed.claimId !== argv[1] &&
+              typeof parsed.claimLeaseUntil === "number" &&
+              parsed.claimLeaseUntil > leaseUntil
+            ) {
+              blocked = true;
+            }
+          } catch {
+            blocked = false;
+          }
+        }
+        if (blocked) {
+          result = 0;
+        } else {
+          this.setEntry(key, argv[0], Number(argv[3]));
+          result = 1;
+        }
+      }
+    } else if (script.includes("-- clear_stale_lineage")) {
+      // CLEAR_STALE_LINEAGE_LUA
+      const entry = this.getEntry(key);
+      if (!entry) {
+        result = 0;
+      } else {
+        try {
+          const parsed = JSON.parse(entry.value) as Record<string, unknown>;
+          const matchesAccess = argv[0] !== "" && parsed.newAccessToken === argv[0];
+          const matchesClaim = argv[1] !== "" && parsed.claimId === argv[1];
+          if (!parsed || typeof parsed !== "object" || (!matchesAccess && !matchesClaim)) {
+            result = 0;
+          } else {
+            const provisional = {
+              grantId: parsed.grantId,
+              clientId: parsed.clientId,
+              tokenType: parsed.tokenType,
+            };
+            if (entry.expiresAtMs === undefined) {
+              this.data.set(key, { value: JSON.stringify(provisional) });
+              result = 1;
+            } else if (entry.expiresAtMs - Date.now() > 0) {
+              this.data.set(key, { value: JSON.stringify(provisional), expiresAtMs: entry.expiresAtMs });
+              result = 1;
+            } else {
+              this.data.delete(key);
+              result = 0;
+            }
+          }
+        } catch {
+          result = 0;
+        }
+      }
     } else {
       throw new Error(`Unexpected Lua script in cluster mock: ${script}`);
     }
@@ -603,10 +943,10 @@ describe("RedisTokenStore — cluster-mode CROSSSLOT safety & concurrency races"
       await store.setTokenRecord(r1.accessToken, r1, 86400);
       await store.setRefreshIndex(r1.refreshToken, r1.accessToken, 86400);
 
-      // Inject revocation right BEFORE committed lineage is written (after Step 5 passed).
-      // Revocation sees provisional lineage, writes tombstone; rotation's post-write fence purges r2.
+      // Inject revocation right BEFORE pre-finalize lineage is written (after Step 5 passed).
+      // Revocation sees provisional lineage, writes tombstone; rotation's finalize/commit fence purges r2.
       redis.onBefore(
-        (e) => e.command === "SET" && e.keys[0] === "elnora:mcp:lineage:acc-1" && !e.args.includes("NX"),
+        (e) => e.command === "EVAL" && e.keys[0] === "elnora:mcp:lineage:acc-1",
         async () => {
           const kind = await store.revokeTokenAtomically(r1.refreshToken, r1.clientId, 86400);
           expect(kind).toBe("refresh");
@@ -976,7 +1316,9 @@ describe("RedisTokenStore — cluster-mode CROSSSLOT safety & concurrency races"
           true,
         );
         vi.mocked(axios.post).mockResolvedValueOnce(platformRenewal);
-        await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(ServerError);
+        await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(
+          TemporarilyUnavailableError,
+        );
 
         vi.mocked(axios.post).mockResolvedValueOnce(platformRenewal);
         const retried = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
@@ -1155,35 +1497,254 @@ describe("RedisTokenStore — cluster-mode CROSSSLOT safety & concurrency races"
       await store.setRefreshIndex(r1.refreshToken, r1.accessToken, 3600);
 
       const send = redis.call.bind(redis);
-      const call = vi.spyOn(redis, "call");
-      if (step === "retire") call.mockImplementationOnce(send);
-      call.mockImplementationOnce(async (command, ...args) => {
-        await send(command, ...args);
+      let duplicated = false;
+      vi.spyOn(redis, "call").mockImplementation(async (command, ...args) => {
+        const script = String(args[0] ?? "");
+        const key = String(args[2] ?? "");
+        const isTarget =
+          key === "elnora:mcp:refresh:ref-1" &&
+          (step === "claim" ? script.includes("parsed.oldAccessToken") : script.includes("DEL"));
+        if (!duplicated && isTarget) {
+          duplicated = true;
+          await send(command, ...args);
+          return send(command, ...args);
+        }
         return send(command, ...args);
       });
 
       expect(await store.rotateGrantAtomically(r1.accessToken, r1.refreshToken, "g-resend", r2, 3600)).toBe(true);
+      expect(duplicated).toBe(true);
       expect(await store.getRefreshIndex(r2.refreshToken)).toBe(r2.accessToken);
       expect(redis.rawHas("elnora:mcp:refresh:ref-1")).toBe(false);
-      expect(redis.evalHistory).toHaveLength(3);
     });
 
-    it("gets the refresh lock when the Redis client sends the command twice because the first reply was lost", async () => {
+    it("lost-reply retire fallback recovers across lease expiry when our activeClaimId owns grant-state, but refuses a stale worker whose claim was reclaimed", async () => {
+      const baseNow = Date.now();
+      let currentNow = baseNow;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+      try {
+        // 1) Lost reply on FINALIZE_REFRESH_CLAIM_LUA + clock ticks past leaseUntil before fallback check:
+        // grant-state still holds our activeClaimId (unrevoked, unreclaimed), so our tokens stay committed.
+        const r1 = makeRecord({ grantId: "g-lost-late", accessToken: "acc-ll1", refreshToken: "ref-ll1" });
+        const r2 = makeRecord({ grantId: "g-lost-late", accessToken: "acc-ll2", refreshToken: "ref-ll2" });
+        await store.setTokenRecord(r1.accessToken, r1, 3600);
+        await store.setRefreshIndex(r1.refreshToken, r1.accessToken, 3600);
+
+        const send = redis.call.bind(redis);
+        let duplicated = false;
+        const callSpy = vi.spyOn(redis, "call").mockImplementation(async (command, ...args) => {
+          const script = String(args[0] ?? "");
+          const key = String(args[2] ?? "");
+          if (!duplicated && key === "elnora:mcp:refresh:ref-ll1" && script.includes("DEL")) {
+            duplicated = true;
+            await send(command, ...args);
+            currentNow = baseNow + 20_000; // Cross leaseUntil before lost-reply retry executes
+            return send(command, ...args);
+          }
+          return send(command, ...args);
+        });
+
+        expect(await store.rotateGrantAtomically(r1.accessToken, r1.refreshToken, "g-lost-late", r2, 3600)).toBe(true);
+        expect(await store.getTokenRecord(r2.accessToken)).toEqual(r2);
+        expect(await store.getRefreshIndex(r2.refreshToken)).toBe(r2.accessToken);
+        callSpy.mockRestore();
+
+        // 2) Stale Worker A writes (at-A, rt-A), stalls past leaseUntil, Worker B reclaims and commits (at-B, rt-B),
+        // deleting refresh:{old}. When Worker A hits finalize -> 0 -> fallback MUST see Worker B committed grant-state
+        // (activeClaimId !== claimA) and reject Worker A, purging ONLY (at-A, rt-A) and leaving Worker B intact.
+        currentNow = baseNow + 40_000;
+        const sOld = makeRecord({ grantId: "g-stale-fb", accessToken: "acc-sf0", refreshToken: "ref-sf0" });
+        const sA = makeRecord({ grantId: "g-stale-fb", accessToken: "acc-sfA", refreshToken: "ref-sfA" });
+        const sB = makeRecord({ grantId: "g-stale-fb", accessToken: "acc-sfB", refreshToken: "ref-sfB" });
+        await store.setTokenRecord(sOld.accessToken, sOld, 3600);
+        await store.setRefreshIndex(sOld.refreshToken, sOld.accessToken, 3600);
+
+        let releaseA!: () => void;
+        const aPaused = new Promise<void>((resolve) => {
+          redis.onBefore(
+            (e) =>
+              e.command === "EVAL" &&
+              e.keys[0] === "elnora:mcp:refresh:ref-sf0" &&
+              String(e.args[0] ?? "").includes("DEL"),
+            async () => {
+              resolve();
+              await new Promise<void>((r) => {
+                releaseA = r;
+              });
+            },
+            true,
+          );
+        });
+
+        const workerA = store.rotateGrantAtomically(sOld.accessToken, sOld.refreshToken, "g-stale-fb", sA, 3600);
+        await aPaused;
+
+        currentNow = baseNow + 56_000;
+        expect(await store.rotateGrantAtomically(sOld.accessToken, sOld.refreshToken, "g-stale-fb", sB, 3600)).toBe(true);
+
+        // Re-inject Worker A's keys to simulate Worker A writing late after Worker B finished.
+        await store.setTokenRecord(sA.accessToken, sA, 3600);
+        await store.setRefreshIndex(sA.refreshToken, sA.accessToken, 3600);
+
+        releaseA();
+        expect(await workerA).toBe(false);
+        expect(await store.getTokenRecord(sA.accessToken)).toBeUndefined();
+        expect(await store.getRefreshIndex(sA.refreshToken)).toBeUndefined();
+        expect(await store.getTokenRecord(sB.accessToken)).toEqual(sB);
+        expect(await store.getRefreshIndex(sB.refreshToken)).toBe(sB.accessToken);
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it("gets the refresh lock on lost reply and enforces owner-UUID CAS on unlockRefresh", async () => {
       const send = redis.set.bind(redis);
       vi.spyOn(redis, "set").mockImplementationOnce(async (...args: Parameters<typeof send>) => {
         await send(...args);
         return send(...args);
       });
 
-      expect(await store.lockRefresh("ref-1", 60)).toBe(true);
-      expect(await store.lockRefresh("ref-1", 60)).toBe(false);
-      await store.unlockRefresh("ref-1");
-      expect(await store.lockRefresh("ref-1", 60)).toBe(true);
+      const lockA = await store.lockRefresh("ref-1", 60);
+      expect(typeof lockA).toBe("string");
+      expect(await store.lockRefresh("ref-1", 60)).toBeNull();
+      // A wrong or stale owner token MUST NOT unlock another worker's live lock.
+      await store.unlockRefresh("ref-1", "stale-owner-token");
+      expect(await store.lockRefresh("ref-1", 60)).toBeNull();
+      // The real owner unlocks cleanly.
+      await store.unlockRefresh("ref-1", lockA!);
+      const lockB = await store.lockRefresh("ref-1", 60);
+      expect(typeof lockB).toBe("string");
+      expect(lockB).not.toBe(lockA);
+      // Stale lockA still cannot unlock lockB.
+      await store.unlockRefresh("ref-1", lockA!);
+      expect(await store.lockRefresh("ref-1", 60)).toBeNull();
+      await store.unlockRefresh("ref-1", lockB!);
+      expect(await store.lockRefresh("ref-1", 60)).not.toBeNull();
+    });
+
+    it("enforces claim-owner checks in restore and finalize Lua scripts (stale worker cannot restore or finalize another claim)", async () => {
+      const baseNow = Date.now();
+      let currentNow = baseNow;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+      try {
+        // 1) Stale worker A hits a write error AFTER Worker B has already reclaimed refresh:{old} with claimB:
+        // Worker A's catch-block RESTORE_REFRESH_INDEX_LUA MUST NOT clobber Worker B's pending claimB!
+        const rOld = makeRecord({ grantId: "g-cas-res", accessToken: "acc-cr0", refreshToken: "ref-cr0" });
+        const rA = makeRecord({ grantId: "g-cas-res", accessToken: "acc-crA", refreshToken: "ref-crA" });
+        const rB = makeRecord({ grantId: "g-cas-res", accessToken: "acc-crB", refreshToken: "ref-crB" });
+        await store.setTokenRecord(rOld.accessToken, rOld, 3600);
+        await store.setRefreshIndex(rOld.refreshToken, rOld.accessToken, 3600);
+
+        let releaseA!: () => void;
+        const aPaused = new Promise<void>((resolve) => {
+          redis.onBefore(
+            (e) => e.command === "SET" && e.keys[0] === "elnora:mcp:token:acc-crA",
+            async () => {
+              resolve();
+              await new Promise<void>((r) => {
+                releaseA = r;
+              });
+              throw new Error("Worker A delayed write error");
+            },
+            true,
+          );
+        });
+
+        const workerA = store.rotateGrantAtomically(rOld.accessToken, rOld.refreshToken, "g-cas-res", rA, 3600);
+        await aPaused;
+
+        // Expire Worker A's lease; Worker B claims refresh:{old} and pauses before finalize.
+        currentNow = baseNow + 16_000;
+        let releaseB!: () => void;
+        const bClaimed = new Promise<void>((resolve) => {
+          redis.onBefore(
+            (e) => e.command === "SET" && e.keys[0] === "elnora:mcp:token:acc-crB",
+            async () => {
+              resolve();
+              await new Promise<void>((r) => {
+                releaseB = r;
+              });
+            },
+            true,
+          );
+        });
+        const workerB = store.rotateGrantAtomically(rOld.accessToken, rOld.refreshToken, "g-cas-res", rB, 3600);
+        await bClaimed;
+
+        // Release Worker A -> throws -> runs catch block -> RESTORE_REFRESH_INDEX_LUA MUST reject (claimA !== claimB).
+        releaseA();
+        await expect(workerA).rejects.toThrow("Worker A delayed write error");
+
+        // Worker B's pending claim is STILL intact and Worker B finishes cleanly.
+        const rawPendingB = redis.rawGet("elnora:mcp:refresh:ref-cr0");
+        expect(rawPendingB).toContain("acc-crB");
+        releaseB();
+        expect(await workerB).toBe(true);
+        expect(await store.getTokenRecord(rB.accessToken)).toEqual(rB);
+        expect(await store.getRefreshIndex(rB.refreshToken)).toBe(rB.accessToken);
+
+        // 2) Stale worker A runs FINALIZE_REFRESH_CLAIM_LUA while Worker B holds an active pending claim:
+        // FINALIZE_REFRESH_CLAIM_LUA MUST reject (claimA !== claimB) and leave Worker B's pending claim intact!
+        currentNow = baseNow + 40_000;
+        const fOld = makeRecord({ grantId: "g-cas-fin", accessToken: "acc-cf0", refreshToken: "ref-cf0" });
+        const fA = makeRecord({ grantId: "g-cas-fin", accessToken: "acc-cfA", refreshToken: "ref-cfA" });
+        const fB = makeRecord({ grantId: "g-cas-fin", accessToken: "acc-cfB", refreshToken: "ref-cfB" });
+        await store.setTokenRecord(fOld.accessToken, fOld, 3600);
+        await store.setRefreshIndex(fOld.refreshToken, fOld.accessToken, 3600);
+
+        let releaseFA!: () => void;
+        const faPaused = new Promise<void>((resolve) => {
+          redis.onBefore(
+            (e) =>
+              e.command === "EVAL" &&
+              e.keys[0] === "elnora:mcp:refresh:ref-cf0" &&
+              String(e.args[0] ?? "").includes("DEL"),
+            async () => {
+              resolve();
+              await new Promise<void>((r) => {
+                releaseFA = r;
+              });
+            },
+            true,
+          );
+        });
+        const faPromise = store.rotateGrantAtomically(fOld.accessToken, fOld.refreshToken, "g-cas-fin", fA, 3600);
+        await faPaused;
+
+        currentNow = baseNow + 56_000;
+        let releaseFB!: () => void;
+        const fbClaimed = new Promise<void>((resolve) => {
+          redis.onBefore(
+            (e) => e.command === "SET" && e.keys[0] === "elnora:mcp:token:acc-cfB",
+            async () => {
+              resolve();
+              await new Promise<void>((r) => {
+                releaseFB = r;
+              });
+            },
+            true,
+          );
+        });
+        const fbPromise = store.rotateGrantAtomically(fOld.accessToken, fOld.refreshToken, "g-cas-fin", fB, 3600);
+        await fbClaimed;
+
+        // Release Worker A while Worker B's pending claim is LIVE: FINALIZE_REFRESH_CLAIM_LUA MUST NOT delete it!
+        releaseFA();
+        expect(await faPromise).toBe(false);
+        expect(redis.rawGet("elnora:mcp:refresh:ref-cf0")).toContain("acc-cfB");
+
+        releaseFB();
+        expect(await fbPromise).toBe(true);
+        expect(await store.getTokenRecord(fB.accessToken)).toEqual(fB);
+        expect(await store.getRefreshIndex(fB.refreshToken)).toBe(fB.accessToken);
+      } finally {
+        nowSpy.mockRestore();
+      }
     });
 
     it.each([
-      ["a tombstone read", (e: CommandEvent) => e.command === "EXISTS" && e.keys[0] === "elnora:mcp:revoked-grant:g-late"],
-      ["a lineage write", (e: CommandEvent) => e.command === "SET" && e.keys[0].startsWith("elnora:mcp:lineage:")],
+      ["a grant-state commit", (e: CommandEvent) => e.command === "EVAL" && e.keys[0] === "elnora:mcp:grant-state:g-late"],
+      ["a final tombstone read", (e: CommandEvent) => e.command === "GET" && e.keys[0] === "elnora:mcp:grant-state:g-late"],
     ])("keeps the new tokens when %s fails after refresh:{old} is retired", async (_label, matches) => {
       const r1 = makeRecord({ grantId: "g-late", accessToken: "acc-1", refreshToken: "ref-1" });
       const r2 = makeRecord({ grantId: "g-late", accessToken: "acc-2", refreshToken: "ref-2" });
@@ -1292,39 +1853,91 @@ describe("RedisTokenStore — cluster-mode CROSSSLOT safety & concurrency races"
       }
     });
 
-    it("refuses to mint a second successor after lease expiry when crashed worker already wrote token:{new} and cleans up if complete", async () => {
+    it("rolls back undisclosed replacement tokens after lease expiry when crashed before finalize so client retry recovers without stranding", async () => {
       const r1 = makeRecord({ grantId: "g-post-tok", accessToken: "acc-1", refreshToken: "ref-1" });
-      const rWritten = makeRecord({ grantId: "g-post-tok", accessToken: "acc-written", refreshToken: "ref-written" });
-      const rDuplicate = makeRecord({ grantId: "g-post-tok", accessToken: "acc-dup", refreshToken: "ref-dup" });
+      const rUndisclosed = makeRecord({ grantId: "g-post-tok", accessToken: "acc-written", refreshToken: "ref-written" });
+      const rRecovered = makeRecord({ grantId: "g-post-tok", accessToken: "acc-recovered", refreshToken: "ref-recovered" });
       await store.setTokenRecord(r1.accessToken, r1, 86400);
-      await store.setTokenRecord(rWritten.accessToken, rWritten, 86400);
-      await store.setRefreshIndex(rWritten.refreshToken, rWritten.accessToken, 86400);
+      await store.setTokenRecord(rUndisclosed.accessToken, rUndisclosed, 86400);
+      await store.setRefreshIndex(rUndisclosed.refreshToken, rUndisclosed.accessToken, 86400);
 
-      // Simulate worker crash after writing both token:{new} and refresh:{new}, before deleting refresh:{old}.
+      // Simulate worker crash after writing both token:{new} and refresh:{new}, BEFORE deleting refresh:{old}
+      // (so the HTTP client NEVER received acc-written / ref-written).
       await redis.set(
         `elnora:mcp:refresh:${r1.refreshToken}`,
         JSON.stringify({
           pending: true,
-          claimId: "claim-written-complete",
+          claimId: "claim-written-undisclosed",
           oldAccessToken: r1.accessToken,
-          newAccessToken: rWritten.accessToken,
+          newAccessToken: rUndisclosed.accessToken,
+          newRefreshToken: rUndisclosed.refreshToken,
+          grantId: "g-post-tok",
+          clientId: r1.clientId,
           leaseUntil: Date.now() - 1000,
         }),
         "EX",
         86400,
       );
 
-      expect(await store.rotateGrantAtomically(r1.accessToken, r1.refreshToken, "g-post-tok", rDuplicate, 86400)).toBe(
-        false,
+      // Client retry rolls back the undisclosed tokens and succeeds cleanly with zero duplicate successors.
+      expect(await store.rotateGrantAtomically(r1.accessToken, r1.refreshToken, "g-post-tok", rRecovered, 86400)).toBe(
+        true,
       );
-      expect(await store.getTokenRecord(rDuplicate.accessToken)).toBeUndefined();
-      expect(await store.getRefreshIndex(rDuplicate.refreshToken)).toBeUndefined();
-
-      // Completed stale claim and old access token were cleaned up; written successor remains intact.
+      expect(await store.getTokenRecord(rUndisclosed.accessToken)).toBeUndefined();
+      expect(await store.getRefreshIndex(rUndisclosed.refreshToken)).toBeUndefined();
       expect(redis.rawHas(`elnora:mcp:refresh:${r1.refreshToken}`)).toBe(false);
       expect(await store.getTokenRecord(r1.accessToken)).toBeUndefined();
-      expect(await store.getTokenRecord(rWritten.accessToken)).toEqual(rWritten);
-      expect(await store.getRefreshIndex(rWritten.refreshToken)).toBe(rWritten.accessToken);
+      expect(await store.getTokenRecord(rRecovered.accessToken)).toEqual(rRecovered);
+      expect(await store.getRefreshIndex(rRecovered.refreshToken)).toBe(rRecovered.accessToken);
+
+      for (const ev of redis.evalHistory) {
+        expect(ev.numKeys).toBe(1);
+      }
+    });
+
+    it("prevents cross-instance revokeRejectedGrant tombstone race when a winning renewal holds an in-place lease or commits between read and tombstone", async () => {
+      const r1 = makeRecord({
+        grantId: "g-tomb-race",
+        accessToken: "acc-tr1",
+        refreshToken: "ref-tr1",
+        platformRefreshToken: "plat-rt-1",
+      });
+      await store.setTokenRecord(r1.accessToken, r1, 86400);
+      await store.setRefreshIndex(r1.refreshToken, r1.accessToken, 86400);
+
+      // Case 1: Instance A starts an in-place renewal (holds inPlaceOwners[claimA]).
+      // Instance B loses and attempts markGrantRevokedIfUnrotated with its own claimB -> MUST refuse!
+      const claimA = await store.beginInPlaceRenewal("g-tomb-race", 30);
+      const claimB = await store.beginInPlaceRenewal("g-tomb-race", 30);
+      expect(claimA).not.toBeNull();
+      expect(claimB).not.toBeNull();
+
+      expect(
+        await store.markGrantRevokedIfUnrotated("g-tomb-race", r1.accessToken, 86400, Date.now(), "plat-rt-1", claimB!),
+      ).toBe(false);
+      expect(await store.isGrantRevoked("g-tomb-race")).toBe(false);
+
+      // Case 2: Instance A persists plat-rt-2 (atomically clearing claimA and advancing platformRefreshHash).
+      // Instance B still presents stale plat-rt-1 -> MUST refuse even after claimA ended!
+      const updated = await store.updateTokenRecordIfExists(
+        r1.accessToken,
+        { ...r1, platformToken: "plat-at-2", platformRefreshToken: "plat-rt-2" },
+        86400,
+        claimA!,
+      );
+      expect(updated).toBe(true);
+
+      expect(
+        await store.markGrantRevokedIfUnrotated("g-tomb-race", r1.accessToken, 86400, Date.now(), "plat-rt-1", claimB!),
+      ).toBe(false);
+      expect(await store.isGrantRevoked("g-tomb-race")).toBe(false);
+      await store.endInPlaceRenewal("g-tomb-race", claimB!);
+
+      // Case 3: Genuine revocation presenting the CURRENT plat-rt-2 with no other active renewal -> succeeds!
+      expect(
+        await store.markGrantRevokedIfUnrotated("g-tomb-race", r1.accessToken, 86400, Date.now(), "plat-rt-2"),
+      ).toBe(true);
+      expect(await store.isGrantRevoked("g-tomb-race")).toBe(true);
 
       for (const ev of redis.evalHistory) {
         expect(ev.numKeys).toBe(1);

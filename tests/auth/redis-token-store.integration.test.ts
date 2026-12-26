@@ -371,12 +371,13 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
       expect(await store.getRefreshIndex(oldRecord.refreshToken)).toBeUndefined();
       expect(await store.getTokenRecord(oldRecord.accessToken)).toBeUndefined();
 
-      // 2. Crash AFTER writing BOTH token:{newAccess} AND refresh:{newRefresh}:
-      // After lease expiry, stale pending claim and oldAccessToken are cleaned up; NO second successor is minted.
+      // 2. Crash AFTER writing BOTH token:{newAccess} AND refresh:{newRefresh}, BEFORE finalize:
+      // Because refresh:{old} still exists, the successor was never disclosed to the HTTP client;
+      // after lease expiry, the undisclosed keys are rolled back and the retry succeeds cleanly.
       const doneGrantId = "grant-family-both-written";
       const doneOld: TokenRecord = { ...mockTokenRecord, grantId: doneGrantId, accessToken: "bw-old-acc", refreshToken: "bw-old-ref" };
       const doneNew: TokenRecord = { ...mockTokenRecord, grantId: doneGrantId, accessToken: "bw-new-acc", refreshToken: "bw-new-ref" };
-      const doneDup: TokenRecord = { ...mockTokenRecord, grantId: doneGrantId, accessToken: "bw-dup-acc", refreshToken: "bw-dup-ref" };
+      const doneRecovered: TokenRecord = { ...mockTokenRecord, grantId: doneGrantId, accessToken: "bw-rec-acc", refreshToken: "bw-rec-ref" };
 
       await store.setTokenRecord(doneOld.accessToken, doneOld, 3600);
       await store.setTokenRecord(doneNew.accessToken, doneNew, 3600);
@@ -398,14 +399,61 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
       );
 
       expect(
-        await store.rotateGrantAtomically(doneOld.accessToken, doneOld.refreshToken, doneGrantId, doneDup, 3600),
-      ).toBe(false);
-      expect(await store.getTokenRecord(doneDup.accessToken)).toBeUndefined();
-      expect(await store.getRefreshIndex(doneDup.refreshToken)).toBeUndefined();
+        await store.rotateGrantAtomically(doneOld.accessToken, doneOld.refreshToken, doneGrantId, doneRecovered, 3600),
+      ).toBe(true);
+      expect(await store.getTokenRecord(doneNew.accessToken)).toBeUndefined();
+      expect(await store.getRefreshIndex(doneNew.refreshToken)).toBeUndefined();
       expect(await cleanupRedis.get(`${TEST_PREFIX}refresh:${doneOld.refreshToken}`)).toBeNull();
       expect(await store.getTokenRecord(doneOld.accessToken)).toBeUndefined();
-      expect(await store.getTokenRecord(doneNew.accessToken)).toEqual(doneNew);
-      expect(await store.getRefreshIndex(doneNew.refreshToken)).toBe(doneNew.accessToken);
+      expect(await store.getTokenRecord(doneRecovered.accessToken)).toEqual(doneRecovered);
+      expect(await store.getRefreshIndex(doneRecovered.refreshToken)).toBe(doneRecovered.accessToken);
+    });
+
+    it("enforces owner-UUID CAS on unlockRefresh and atomic grant-state tombstone guards on real Redis", async () => {
+      const lockA = await store.lockRefresh("live-rt-cas", 60);
+      expect(typeof lockA).toBe("string");
+      await store.unlockRefresh("live-rt-cas", "wrong-owner");
+      expect(await store.lockRefresh("live-rt-cas", 60)).toBeNull();
+      await store.unlockRefresh("live-rt-cas", lockA!);
+      const lockB = await store.lockRefresh("live-rt-cas", 60);
+      expect(typeof lockB).toBe("string");
+      await store.unlockRefresh("live-rt-cas", lockB!);
+
+      const grantId = "grant-live-tombstone";
+      const rec: TokenRecord = {
+        ...mockTokenRecord,
+        grantId,
+        accessToken: "lt-acc-1",
+        refreshToken: "lt-ref-1",
+        platformRefreshToken: "lt-plat-rt-1",
+      };
+      await store.setTokenRecord(rec.accessToken, rec, 3600);
+      const claimA = await store.beginInPlaceRenewal(grantId, 30);
+      const claimB = await store.beginInPlaceRenewal(grantId, 30);
+      expect(claimA).not.toBeNull();
+      expect(claimB).not.toBeNull();
+
+      // Another active in-place renewal prevents tombstoning.
+      expect(
+        await store.markGrantRevokedIfUnrotated(grantId, rec.accessToken, 3600, Date.now(), "lt-plat-rt-1", claimB!),
+      ).toBe(false);
+      // Committing a renewed platform refresh token also prevents stale tombstoning.
+      expect(
+        await store.updateTokenRecordIfExists(
+          rec.accessToken,
+          { ...rec, platformToken: "lt-plat-at-2", platformRefreshToken: "lt-plat-rt-2" },
+          3600,
+          claimA!,
+        ),
+      ).toBe(true);
+      expect(
+        await store.markGrantRevokedIfUnrotated(grantId, rec.accessToken, 3600, Date.now(), "lt-plat-rt-1", claimB!),
+      ).toBe(false);
+      await store.endInPlaceRenewal(grantId, claimB!);
+      expect(
+        await store.markGrantRevokedIfUnrotated(grantId, rec.accessToken, 3600, Date.now(), "lt-plat-rt-2"),
+      ).toBe(true);
+      expect(await store.isGrantRevoked(grantId)).toBe(true);
     });
 
     it("enforces stale-lease fencing on real Redis when slow worker A is reclaimed by worker B", async () => {

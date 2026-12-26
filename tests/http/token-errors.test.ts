@@ -205,12 +205,12 @@ describe("POST /token — refresh_token grant errors", () => {
     ]);
   });
 
-  it("keeps a transient platform outage a retryable 500 server_error without destroying the grant", async () => {
+  it("keeps a transient platform outage a retryable temporarily_unavailable without destroying the grant", async () => {
     const refreshToken = await seedRefreshToken();
     platformPost.mockRejectedValueOnce(new Error("ECONNREFUSED"));
 
     const outage = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken });
-    expect({ status: outage.status, error: outage.body.error }).toEqual({ status: 500, error: "server_error" });
+    expect({ status: outage.status, error: outage.body.error }).toEqual({ status: 400, error: "temporarily_unavailable" });
 
     platformPost.mockResolvedValueOnce(platformRenewal);
     const retry = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken });
@@ -218,12 +218,12 @@ describe("POST /token — refresh_token grant errors", () => {
     expect(retry.body.refresh_token).toEqual(expect.any(String));
   });
 
-  it("keeps the grant when the platform refuses this server's own credentials (HTTP 401): a retryable 500", async () => {
+  it("keeps the grant when the platform refuses this server's own credentials (HTTP 401): retryable temporarily_unavailable", async () => {
     const refreshToken = await seedRefreshToken();
     platformPost.mockRejectedValueOnce(httpError(401));
 
     const refused = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken });
-    expect({ status: refused.status, error: refused.body.error }).toEqual({ status: 500, error: "server_error" });
+    expect({ status: refused.status, error: refused.body.error }).toEqual({ status: 400, error: "temporarily_unavailable" });
 
     platformPost.mockResolvedValueOnce(platformRenewal);
     const retry = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken });
@@ -234,12 +234,12 @@ describe("POST /token — refresh_token grant errors", () => {
     ["refuses this server's client credentials", httpError(401, { error: "invalid_client", error_description: "Invalid client_secret." })],
     ["reports a fault of its own", httpError(500, { error: "server_error", error_description: "The token request could not be completed." })],
     ["reports a client id that does not match", rejectedRefresh("Client ID mismatch.")],
-  ])("keeps the grant when the platform %s: a retryable 500", async (_case, error) => {
+  ])("keeps the grant when the platform %s: retryable temporarily_unavailable", async (_case, error) => {
     const refreshToken = await seedRefreshToken();
     platformPost.mockRejectedValueOnce(error);
 
     const refused = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken });
-    expect({ status: refused.status, error: refused.body.error }).toEqual({ status: 500, error: "server_error" });
+    expect({ status: refused.status, error: refused.body.error }).toEqual({ status: 400, error: "temporarily_unavailable" });
 
     platformPost.mockResolvedValueOnce(platformRenewal);
     const retry = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken });

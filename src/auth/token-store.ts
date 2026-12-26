@@ -18,8 +18,16 @@ export interface TokenStore {
   // --- Token records (long-lived, 30 day TTL) ---
   getTokenRecord(accessToken: string): Promise<TokenRecord | undefined>;
   setTokenRecord(accessToken: string, record: TokenRecord, ttlSeconds: number): Promise<void>;
-  /** Atomically replace an existing token record only if it has not been deleted/revoked. */
-  updateTokenRecordIfExists(accessToken: string, record: TokenRecord, ttlSeconds: number): Promise<boolean>;
+  /**
+   * Atomically replace an existing token record only if it has not been deleted/revoked.
+   * When `ownInPlaceClaimId` is provided, also clears that in-place renewal lease atomically.
+   */
+  updateTokenRecordIfExists(
+    accessToken: string,
+    record: TokenRecord,
+    ttlSeconds: number,
+    ownInPlaceClaimId?: string,
+  ): Promise<boolean>;
   deleteTokenRecord(accessToken: string): Promise<void>;
 
   // --- Refresh token index (refreshToken → accessToken mapping) ---
@@ -27,13 +35,34 @@ export interface TokenStore {
   getRefreshIndex(refreshToken: string): Promise<string | undefined>;
   setRefreshIndex(refreshToken: string, accessToken: string, ttlSeconds: number): Promise<void>;
   deleteRefreshIndex(refreshToken: string): Promise<void>;
-  /** Reserve a refresh token for one refresh at a time; false while another request holds it. */
-  lockRefresh(refreshToken: string, ttlSeconds: number): Promise<boolean>;
-  unlockRefresh(refreshToken: string): Promise<void>;
+  /** Reserve a refresh token for one refresh at a time; returns a lock owner token, or null while held. */
+  lockRefresh(refreshToken: string, ttlSeconds: number): Promise<string | null>;
+  /** Release a refresh lock only when it is still owned by `lockId`. */
+  unlockRefresh(refreshToken: string, lockId: string): Promise<void>;
+  /**
+   * Record an active in-place platform token renewal lease on `grantId` so another instance cannot
+   * tombstone the grant before this renewal persists. Returns the claim ID if acquired, or null.
+   */
+  beginInPlaceRenewal(grantId: string, ttlSeconds: number): Promise<string | null>;
+  /** Release an in-place renewal lease on `grantId` only if still owned by `claimId`. */
+  endInPlaceRenewal(grantId: string, claimId: string): Promise<void>;
 
   // --- Grant family revocation & atomic rotation ---
   /** Mark a grant family as revoked (tombstone) so concurrent or in-flight refreshes cannot keep rotated tokens alive. */
   markGrantRevoked(grantId: string, ttlSeconds: number): Promise<void>;
+  /**
+   * Atomically tombstone a grant family ONLY if no live rotation claim is active, no other worker's
+   * in-place renewal lease is active, no committed successor has replaced `expectedOldAccessToken`,
+   * and (when supplied) the grant's platform refresh token has not been renewed in place.
+   */
+  markGrantRevokedIfUnrotated(
+    grantId: string,
+    expectedOldAccessToken: string,
+    ttlSeconds: number,
+    nowMs?: number,
+    expectedPlatformRefreshToken?: string,
+    ownInPlaceClaimId?: string,
+  ): Promise<boolean>;
   /** Check whether a grant family has been tombstoned as revoked. */
   isGrantRevoked(grantId: string): Promise<boolean>;
   /**

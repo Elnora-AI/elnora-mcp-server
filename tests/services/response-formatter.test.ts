@@ -257,6 +257,32 @@ describe("formatToolResult", () => {
       expect(cut(map)).toMatchObject({ truncated: true, originalChars: JSON.stringify(map).length });
       expect(cut("\u0001".repeat(LIMIT))).toMatchObject({ truncated: true });
     });
+
+    it("never splits UTF-16 surrogate pairs when truncating JSON strings or plain text with non-BMP characters", () => {
+      // Test both odd and even prefix offsets across emoji and supplementary math symbols.
+      for (const prefix of ["", "a"]) {
+        const text = `${prefix}${"🧬🧪𝐀".repeat(2500)}`;
+        // Structured JSON truncation (leadingText path, above ENVELOPE_CHARS)
+        for (const maxChars of [900, 901, 1000, 1001, 2000, 2001]) {
+          const out = formatToolResult(JSON.stringify({ id: "t", body: text }), { maxChars });
+          expect(out.length).toBeLessThanOrEqual(maxChars);
+          expect(out.isWellFormed()).toBe(true);
+          const parsed = JSON.parse(out) as { body?: string; truncated?: boolean };
+          expect(parsed.truncated).toBe(true);
+          if (typeof parsed.body === "string" && parsed.body.length > 0) {
+            const lastCode = parsed.body.charCodeAt(parsed.body.length - 1);
+            expect(lastCode < 0xd800 || lastCode > 0xdbff).toBe(true);
+            expect(parsed.body.isWellFormed()).toBe(true);
+          }
+        }
+        // Plain-text fallback path (small maxChars or raw non-JSON text)
+        for (const maxChars of [50, 51, 120, 121]) {
+          const plainOut = formatToolResult(text, { maxChars });
+          expect(plainOut.length).toBeLessThanOrEqual(maxChars);
+          expect(plainOut.isWellFormed()).toBe(true);
+        }
+      }
+    });
   });
 
   describe("100k-char cap enforcement", () => {
