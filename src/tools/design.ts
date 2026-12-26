@@ -19,7 +19,7 @@ export function registerDesignTools(
     {
       title: "elnora_design",
       description:
-        "Manage the organization's brand design profile and deliverable logo. Actions: get (design:read); update, reset, uploadLogo, deleteLogo (design:write).",
+        "Manage the organization's brand design profile and deliverable logo. Actions: get (design:read); reset, deleteLogo (design:write); update, uploadLogo (design:read and design:write).",
       inputSchema: {
         action: z.enum(actionsOf("elnora_design")).describe("Operation to perform"),
         content: z.string().max(50_000).optional().describe("Markdown design profile content (update)"),

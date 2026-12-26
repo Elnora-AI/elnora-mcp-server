@@ -20,7 +20,7 @@ export function registerSourceTools(
     {
       title: "elnora_sources",
       description:
-        "Manage external Knowledge Sources (SharePoint, OneDrive, Google Drive sync). Actions: list, items (sources:read); create, update, sync, stop, recover, delete (sources:write).",
+        "Manage external Knowledge Sources (SharePoint, OneDrive, Google Drive sync). Actions: list, items (sources:read); create, sync, stop, recover, delete (sources:write); update (sources:read and sources:write).",
       inputSchema: {
         action: z.enum(actionsOf("elnora_sources")).describe("Operation to perform"),
         sourceId: z.string().uuid().optional().describe("Knowledge source UUID (for items, update, sync, stop, recover, delete)"),

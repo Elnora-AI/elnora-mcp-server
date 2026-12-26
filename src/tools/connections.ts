@@ -24,7 +24,7 @@ export function registerConnectionTools(
     {
       title: "elnora_connections",
       description:
-        "Inspect provider catalog, MCP connections, and Slack status (connections:read) or manage your personal (scope='user') MCP connections (connections:write).",
+        "Inspect provider catalog, MCP connections, and Slack status (connections:read) or manage your personal (scope='user') MCP connections: create, delete (connections:write); update, setEnabled, setDefault, probe (connections:read and connections:write).",
       inputSchema: {
         action: z.enum(actionsOf("elnora_connections")).describe("Operation to perform"),
         connectionId: connIdSchema.optional().describe("Connection ID (update, setEnabled, setDefault, probe, delete)"),

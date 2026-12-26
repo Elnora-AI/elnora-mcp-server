@@ -21,7 +21,7 @@ export function registerSkillTools(
     {
       title: "elnora_skills",
       description:
-        "Manage personal and organization skills/workflows. Actions: list, get, members, memberGet (skills:read); update, restore, publish, memberPublish, delete (skills:write).",
+        "Manage personal and organization skills/workflows. Actions: list, get, members, memberGet (skills:read); restore, publish, memberPublish, delete (skills:write); update (skills:read and skills:write).",
       inputSchema: {
         action: z.enum(actionsOf("elnora_skills")).describe("Operation to perform"),
         scope: z.enum(["user", "org"]).default("user").describe("Skill scope: user or org (for list, get, update, restore, delete)"),

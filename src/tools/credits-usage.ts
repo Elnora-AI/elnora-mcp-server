@@ -39,7 +39,7 @@ export function registerCreditsUsageTools(
     {
       title: "elnora_credits_usage",
       description:
-        "Inspect credits, billing status, spend limits, usage ledger/activity/CSV exports (usage:read) and manage saved usage views (usage:write). In limits and myLimits, a limit that is left out means no limit.",
+        "Inspect credits, billing status, spend limits, usage ledger/activity/CSV exports (usage:read) and manage saved usage views: createView, deleteView (usage:write); updateView (usage:read and usage:write). In limits and myLimits, a limit that is left out means no limit.",
       inputSchema: {
         action: z.enum(actionsOf("elnora_credits_usage")).describe("Operation to perform"),
         id: z.string().uuid().optional().describe("Activity row UUID or saved view UUID"),
