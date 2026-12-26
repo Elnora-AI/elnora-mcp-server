@@ -1,3 +1,5 @@
+import { classifySensitiveParam } from "../registry/index.js";
+
 /**
  * Structured auth event logger.
  * CoSAI MCP-T12: Log auth events for SIEM correlation.
@@ -40,7 +42,7 @@ export function logToolInvocation(
     timestamp: new Date().toISOString(),
     tool: toolName,
     clientId,
-    params: sanitizeParams(params),
+    params: redactParams(params),
     success: result.success,
     durationMs: result.durationMs,
   };
@@ -57,74 +59,31 @@ function sanitizeLogValue(value: string): string {
 }
 
 /**
- * Redact sensitive parameter values from logs.
- * Keep keys and value types visible for debugging, but mask actual content
- * for fields that might contain user data.
+ * Redact sensitive parameter values from structured audit logs using the canonical
+ * sensitive-parameter classification in `src/registry/`.
+ *
+ * Keeps keys and value types visible for debugging while masking PII, secrets,
+ * free-text content, and bulk user payload arrays.
  */
-const REDACT_CONTENT_KEYS = new Set([
-  "content",
-  "message",
-  "description",
-  "initialmessage",
-  "query",
-  "q",
-  "data",
-  "instructions",
-  "queryspec",
-  "params",
-  "paramsjson",
-  "checksjson",
-  "note",
-  "commandhint",
-  "code",
-]);
-const REDACT_PII_KEYS = new Set([
-  "email",
-  "firstname",
-  "lastname",
-  "token",
-  "platformtoken",
-  "platformrefreshtoken",
-  "refreshtoken",
-  "clientsecret",
-  "apikey",
-  "headers",
-  "headersjson",
-  "secret",
-  "secretid",
-  "password",
-  "authorization",
-  "xservicekey",
-  "servicekey",
-  "link",
-  "url",
-]);
-const REDACT_ARRAY_KEYS = new Set([
-  "fileids",
-  "contextfileids",
-  "scopes",
-  "edits",
-  "items",
-  "ids",
-  "files",
-  "filepaths",
-  "allowedtools",
-  "uploads",
-  "ops",
-  "checks",
-  "unsharepairs",
-]);
-
-function sanitizeParams(params: Record<string, unknown>): Record<string, unknown> {
+export function redactParams(params: Record<string, unknown>): Record<string, unknown> {
   const sanitized: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(params)) {
-    const normalizedKey = key.toLowerCase().replaceAll("_", "");
-    if (REDACT_CONTENT_KEYS.has(normalizedKey)) {
-      sanitized[key] = typeof value === "string" ? `[${value.length} chars]` : Array.isArray(value) ? `[${value.length} items]` : typeof value;
-    } else if (REDACT_PII_KEYS.has(normalizedKey)) {
+    const kind = classifySensitiveParam(key);
+    if (kind === "content") {
+      sanitized[key] =
+        typeof value === "string"
+          ? `[${value.length} chars]`
+          : Array.isArray(value)
+            ? `[${value.length} items]`
+            : typeof value;
+    } else if (kind === "pii") {
       sanitized[key] = "[REDACTED]";
-    } else if (REDACT_ARRAY_KEYS.has(normalizedKey)) {
-      sanitized[key] = Array.isArray(value) ? `[${value.length} items]` : typeof value;
+    } else if (kind === "array") {
+      sanitized[key] = Array.isArray(value)
+        ? `[${value.length} items]`
+        : typeof value === "string"
+          ? `[${value.length} chars]`
+          : typeof value;
     } else if (typeof value === "string") {
       sanitized[key] = sanitizeLogValue(value);
     } else if (Array.isArray(value)) {

@@ -44,6 +44,12 @@ describe("checkToolScopes", () => {
     expect(checkToolScopes("elnora_tasks_stopAgents", ["tasks:write", "tasks:read", "messages:read"], {})).toEqual([]);
   });
 
+  it("requires both tasks:read and files:read for elnora_tasks_attachments", () => {
+    expect(checkToolScopes("elnora_tasks_attachments", ["tasks:read"])).toEqual(["files:read"]);
+    expect(checkToolScopes("elnora_tasks_attachments", ["files:read"])).toEqual(["tasks:read"]);
+    expect(checkToolScopes("elnora_tasks_attachments", ["tasks:read", "files:read"])).toEqual([]);
+  });
+
   it("requires both tasks:write and files:write for elnora_tasks_deleteAttachment", () => {
     expect(checkToolScopes("elnora_tasks_deleteAttachment", ["tasks:write"])).toEqual(["files:write"]);
     expect(checkToolScopes("elnora_tasks_deleteAttachment", ["files:write"])).toEqual(["tasks:write"]);

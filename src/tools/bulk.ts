@@ -1,15 +1,44 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createHash } from "node:crypto";
-import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError } from "../services/error-handler.js";
-import { withGuard } from "./with-guard.js";
-import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 import { isHazardFilename, guessMimeType, extractExtension } from "../lib/formats.generated.js";
+import { registerFromCatalog } from "./registry-mount.js";
 
-const MAX_BULK_ITEMS = 50;
 const MAX_CONCURRENCY = 10;
+
+interface BulkUploadItem {
+  fileName: string;
+  content: string;
+  encoding?: "utf8" | "base64";
+  contentType?: string;
+  folderId?: string;
+  taskId?: string;
+}
+
+interface BulkParams {
+  action:
+    | "filesMove"
+    | "filesArchive"
+    | "filesRestore"
+    | "filesCopy"
+    | "filesShare"
+    | "filesUnshare"
+    | "filesUploadContent"
+    | "tasksArchive"
+    | "tasksUnarchive"
+    | "reviewApprove"
+    | "reviewReject";
+  ids?: string[];
+  destinationFolderId?: string;
+  userId?: number;
+  orgWide?: boolean;
+  role?: "viewer" | "editor" | "admin";
+  unsharePairs?: { fileId: string; aceId: string }[];
+  uploads?: BulkUploadItem[];
+  concurrency?: number;
+}
 
 async function mapConcurrent<T, R>(
   items: readonly T[],
@@ -38,181 +67,142 @@ export function registerBulkTools(
   getClient: () => ElnoraApiClient,
   getContext: () => RequestContext,
 ): void {
-  server.registerTool(
-    "elnora_bulk",
-    {
-      title: "elnora_bulk",
-      description:
-        "Execute up to 50 bulk actions in one round-trip with bounded concurrency and partial-failure reporting. Actions: filesMove, filesArchive, filesRestore, filesCopy, filesShare, filesUnshare, filesUploadContent, reviewApprove, reviewReject (files:write); tasksArchive, tasksUnarchive (tasks:write).",
-      inputSchema: {
-        action: z.enum([
-          "filesMove",
-          "filesArchive",
-          "filesRestore",
-          "filesCopy",
-          "filesShare",
-          "filesUnshare",
-          "filesUploadContent",
-          "tasksArchive",
-          "tasksUnarchive",
-          "reviewApprove",
-          "reviewReject",
-        ]).describe("Bulk operation"),
-        ids: z.array(z.string().uuid()).min(1).max(MAX_BULK_ITEMS).optional().describe("Target UUIDs (files, tasks, or review items)"),
-        destinationFolderId: z.string().uuid().optional().describe("Target folder UUID (filesMove, filesCopy, filesUploadContent)"),
-        userId: z.number().int().positive().optional().describe("Recipient user ID (filesShare)"),
-        orgWide: z.boolean().optional().describe("Share org-wide (filesShare)"),
-        role: z.enum(["viewer", "editor", "admin"]).default("editor").describe("Share role (filesShare)"),
-        unsharePairs: z.array(z.object({ fileId: z.string().uuid(), aceId: z.string().uuid() })).min(1).max(MAX_BULK_ITEMS).optional().describe("Pairs for filesUnshare"),
-        uploads: z.array(z.object({
-          fileName: z.string().min(1).max(255),
-          content: z.string().min(1),
-          encoding: z.enum(["utf8", "base64"]).default("utf8"),
-          contentType: z.string().max(100).optional(),
-          folderId: z.string().uuid().optional(),
-          taskId: z.string().uuid().optional(),
-        })).min(1).max(20).optional().describe("Files to upload end-to-end (filesUploadContent, max 20)"),
-        concurrency: z.number().int().min(1).max(MAX_CONCURRENCY).default(5).describe("Max parallel requests (1-10, default 5)"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    withGuard("elnora_bulk", getContext, async (p) => {
-      const client = getClient();
-      const conc = Math.min(p.concurrency, MAX_CONCURRENCY);
+  registerFromCatalog(server, "elnora_bulk", getContext, async (p: BulkParams) => {
+    const client = getClient();
+    const conc = Math.min(p.concurrency ?? 5, MAX_CONCURRENCY);
+    const role = p.role ?? "editor";
 
-      type ItemOutcome = { id: string; ok: boolean; data?: unknown; error?: string };
+    type ItemOutcome = { id: string; ok: boolean; data?: unknown; error?: string };
 
-      const summarize = (outcomes: ItemOutcome[]) => {
-        const succeeded = outcomes.filter((o) => o.ok);
-        const failed = outcomes.filter((o) => !o.ok);
-        return {
-          content: [{
-            type: "text" as const,
-            text: JSON.stringify({
-              action: p.action,
-              total: outcomes.length,
-              succeededCount: succeeded.length,
-              failedCount: failed.length,
-              results: outcomes,
-            }),
-          }],
-          ...(failed.length > 0 && succeeded.length === 0 ? { isError: true } : {}),
-        };
+    const summarize = (outcomes: ItemOutcome[]) => {
+      const succeeded = outcomes.filter((o) => o.ok);
+      const failed = outcomes.filter((o) => !o.ok);
+      return {
+        content: [{
+          type: "text" as const,
+          text: JSON.stringify({
+            action: p.action,
+            total: outcomes.length,
+            succeededCount: succeeded.length,
+            failedCount: failed.length,
+            results: outcomes,
+          }),
+        }],
+        ...(failed.length > 0 && succeeded.length === 0 ? { isError: true } : {}),
       };
+    };
 
-      if (p.action === "filesUnshare") {
-        if (!p.unsharePairs?.length) {
-          return { content: [{ type: "text" as const, text: "Error: unsharePairs is required for filesUnshare." }], isError: true };
-        }
-        const outcomes = await mapConcurrent(p.unsharePairs, conc, async ({ fileId, aceId }): Promise<ItemOutcome> => {
-          try {
-            await client.del(`/files/${fileId}/share/${aceId}`);
-            return { id: `${fileId}:${aceId}`, ok: true };
-          } catch (err) {
-            return { id: `${fileId}:${aceId}`, ok: false, error: handleApiError(err) };
-          }
-        });
-        return summarize(outcomes);
+    if (p.action === "filesUnshare") {
+      if (!p.unsharePairs?.length) {
+        return { content: [{ type: "text" as const, text: "Error: unsharePairs is required for filesUnshare." }], isError: true };
       }
-
-      if (p.action === "filesUploadContent") {
-        if (!p.uploads?.length) {
-          return { content: [{ type: "text" as const, text: "Error: uploads array is required for filesUploadContent." }], isError: true };
-        }
-        const outcomes = await mapConcurrent(p.uploads, Math.min(conc, 5), async (u): Promise<ItemOutcome> => {
-          if (isHazardFilename(u.fileName)) {
-            return { id: u.fileName, ok: false, error: `Blocked hazard extension '${extractExtension(u.fileName)}'` };
-          }
-          const bytes = u.encoding === "base64" ? Buffer.from(u.content, "base64") : Buffer.from(u.content, "utf8");
-          if (bytes.byteLength === 0 || bytes.byteLength > 5 * 1024 * 1024) {
-            return { id: u.fileName, ok: false, error: "File must be between 1 B and 5 MB for bulk inline upload" };
-          }
-          const mime = u.contentType ?? guessMimeType(u.fileName);
-          const targetFolder = u.folderId ?? p.destinationFolderId;
-          try {
-            const initBody: Record<string, unknown> = {
-              fileName: u.fileName,
-              contentType: mime,
-              fileSizeBytes: bytes.byteLength,
-              ...(targetFolder ? { folderId: targetFolder } : {}),
-              ...(u.taskId ? { taskId: u.taskId } : {}),
-            };
-            const endpoint = targetFolder ? `/folders/${targetFolder}/files/upload` : "/files/upload";
-            const init = await client.post<{ fileId: string; versionId: string; uploadUrl: string }>(endpoint, initBody);
-            await client.putPresignedBytes(init.uploadUrl, bytes, mime);
-            await client.post(`/files/${init.fileId}/upload/confirm`, undefined, { params: { versionId: init.versionId } });
-            return {
-              id: u.fileName,
-              ok: true,
-              data: {
-                fileId: init.fileId,
-                versionId: init.versionId,
-                sizeBytes: bytes.byteLength,
-                sha256: createHash("sha256").update(bytes).digest("hex"),
-              },
-            };
-          } catch (err) {
-            return { id: u.fileName, ok: false, error: handleApiError(err) };
-          }
-        });
-        return summarize(outcomes);
-      }
-
-      if (!p.ids?.length) {
-        return { content: [{ type: "text" as const, text: `Error: ids array is required for action '${p.action}'.` }], isError: true };
-      }
-
-      if ((p.action === "filesMove" || p.action === "filesCopy") && !p.destinationFolderId) {
-        return { content: [{ type: "text" as const, text: `Error: destinationFolderId is required for '${p.action}'.` }], isError: true };
-      }
-
-      if (p.action === "filesShare" && Boolean(p.orgWide) === (p.userId !== undefined)) {
-        return { content: [{ type: "text" as const, text: "Error: filesShare requires exactly one of userId or orgWide=true." }], isError: true };
-      }
-
-      const outcomes = await mapConcurrent(p.ids, conc, async (id): Promise<ItemOutcome> => {
+      const outcomes = await mapConcurrent(p.unsharePairs, conc, async ({ fileId, aceId }): Promise<ItemOutcome> => {
         try {
-          let data: unknown;
-          switch (p.action) {
-            case "filesMove":
-              data = await client.patch(`/files/${id}/move`, { parentFolderId: p.destinationFolderId });
-              break;
-            case "filesArchive":
-              await client.del(`/files/${id}`);
-              data = { archived: true };
-              break;
-            case "filesRestore":
-              data = await client.post(`/files/${id}/restore`, {});
-              break;
-            case "filesCopy":
-              data = await client.post(`/files/${id}/copy`, { destinationFolderId: p.destinationFolderId });
-              break;
-            case "filesShare":
-              data = await client.post(`/files/${id}/share`, p.orgWide ? { isOrgWide: true, role: p.role } : { userId: p.userId, role: p.role });
-              break;
-            case "tasksArchive":
-              await client.del(`/tasks/${id}`);
-              data = { archived: true };
-              break;
-            case "tasksUnarchive":
-              await client.post(`/tasks/${id}/unarchive`, {});
-              data = { unarchived: true };
-              break;
-            case "reviewApprove":
-              data = await client.post(`/kb-review-items/${id}/approve`, {});
-              break;
-            case "reviewReject":
-              data = await client.post(`/kb-review-items/${id}/reject`, {});
-              break;
-          }
-          return { id, ok: true, data };
+          await client.del(`/files/${fileId}/share/${aceId}`);
+          return { id: `${fileId}:${aceId}`, ok: true };
         } catch (err) {
-          return { id, ok: false, error: handleApiError(err) };
+          return { id: `${fileId}:${aceId}`, ok: false, error: handleApiError(err) };
         }
       });
-
       return summarize(outcomes);
-    }),
-  );
+    }
+
+    if (p.action === "filesUploadContent") {
+      if (!p.uploads?.length) {
+        return { content: [{ type: "text" as const, text: "Error: uploads array is required for filesUploadContent." }], isError: true };
+      }
+      const outcomes = await mapConcurrent(p.uploads, Math.min(conc, 5), async (u): Promise<ItemOutcome> => {
+        if (isHazardFilename(u.fileName)) {
+          return { id: u.fileName, ok: false, error: `Blocked hazard extension '${extractExtension(u.fileName)}'` };
+        }
+        const bytes = u.encoding === "base64" ? Buffer.from(u.content, "base64") : Buffer.from(u.content, "utf8");
+        if (bytes.byteLength === 0 || bytes.byteLength > 5 * 1024 * 1024) {
+          return { id: u.fileName, ok: false, error: "File must be between 1 B and 5 MB for bulk inline upload" };
+        }
+        const mime = u.contentType ?? guessMimeType(u.fileName);
+        const targetFolder = u.folderId ?? p.destinationFolderId;
+        try {
+          const initBody: Record<string, unknown> = {
+            fileName: u.fileName,
+            contentType: mime,
+            fileSizeBytes: bytes.byteLength,
+            ...(targetFolder ? { folderId: targetFolder } : {}),
+            ...(u.taskId ? { taskId: u.taskId } : {}),
+          };
+          const endpoint = targetFolder ? `/folders/${targetFolder}/files/upload` : "/files/upload";
+          const init = await client.post<{ fileId: string; versionId: string; uploadUrl: string }>(endpoint, initBody);
+          await client.putPresignedBytes(init.uploadUrl, bytes, mime);
+          await client.post(`/files/${init.fileId}/upload/confirm`, undefined, { params: { versionId: init.versionId } });
+          return {
+            id: u.fileName,
+            ok: true,
+            data: {
+              fileId: init.fileId,
+              versionId: init.versionId,
+              sizeBytes: bytes.byteLength,
+              sha256: createHash("sha256").update(bytes).digest("hex"),
+            },
+          };
+        } catch (err) {
+          return { id: u.fileName, ok: false, error: handleApiError(err) };
+        }
+      });
+      return summarize(outcomes);
+    }
+
+    if (!p.ids?.length) {
+      return { content: [{ type: "text" as const, text: `Error: ids array is required for action '${p.action}'.` }], isError: true };
+    }
+
+    if ((p.action === "filesMove" || p.action === "filesCopy") && !p.destinationFolderId) {
+      return { content: [{ type: "text" as const, text: `Error: destinationFolderId is required for '${p.action}'.` }], isError: true };
+    }
+
+    if (p.action === "filesShare" && Boolean(p.orgWide) === (p.userId !== undefined)) {
+      return { content: [{ type: "text" as const, text: "Error: filesShare requires exactly one of userId or orgWide=true." }], isError: true };
+    }
+
+    const outcomes = await mapConcurrent(p.ids, conc, async (id): Promise<ItemOutcome> => {
+      try {
+        let data: unknown;
+        switch (p.action) {
+          case "filesMove":
+            data = await client.patch(`/files/${id}/move`, { parentFolderId: p.destinationFolderId });
+            break;
+          case "filesArchive":
+            await client.del(`/files/${id}`);
+            data = { archived: true };
+            break;
+          case "filesRestore":
+            data = await client.post(`/files/${id}/restore`, {});
+            break;
+          case "filesCopy":
+            data = await client.post(`/files/${id}/copy`, { destinationFolderId: p.destinationFolderId });
+            break;
+          case "filesShare":
+            data = await client.post(`/files/${id}/share`, p.orgWide ? { isOrgWide: true, role } : { userId: p.userId, role });
+            break;
+          case "tasksArchive":
+            await client.del(`/tasks/${id}`);
+            data = { archived: true };
+            break;
+          case "tasksUnarchive":
+            await client.post(`/tasks/${id}/unarchive`, {});
+            data = { unarchived: true };
+            break;
+          case "reviewApprove":
+            data = await client.post(`/kb-review-items/${id}/approve`, {});
+            break;
+          case "reviewReject":
+            data = await client.post(`/kb-review-items/${id}/reject`, {});
+            break;
+        }
+        return { id, ok: true, data };
+      } catch (err) {
+        return { id, ok: false, error: handleApiError(err) };
+      }
+    });
+
+    return summarize(outcomes);
+  });
 }

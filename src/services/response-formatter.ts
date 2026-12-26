@@ -6,19 +6,14 @@
  * smart truncation that NEVER emits broken mid-JSON slices.
  */
 
-import { z } from "zod";
 import { CHARACTER_LIMIT } from "../constants.js";
+import { OUTPUT_OPTIONS_SHAPE } from "../registry/index.js";
 
 /**
- * Shared Zod schema fragment for output options.
+ * Shared Zod schema fragment for output options (re-exported from the canonical registry).
  * compact defaults to true for token efficiency; callers can pass compact=false for full raw JSON.
  */
-export const OUTPUT_OPTIONS_SCHEMA = {
-  compact: z.boolean().optional()
-    .describe("Strip null/empty values (default true). Pass false for full raw JSON."),
-  fields: z.string().optional()
-    .describe("Comma-separated fields to keep (e.g. 'id,name,status')."),
-};
+export const OUTPUT_OPTIONS_SCHEMA = OUTPUT_OPTIONS_SHAPE;
 
 /**
  * Post-process a JSON string tool result with compact/fields options and structured truncation.

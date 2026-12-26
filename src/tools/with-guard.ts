@@ -1,5 +1,10 @@
 import { RequestContext } from "../server.js";
-import { checkToolScopes, getRequiredScopesForCall, TOOL_SCOPES } from "./scope-guard.js";
+import {
+  checkToolScopes,
+  resolveMaxOutputChars,
+  resolveRequiredScopes,
+  TOOL_SCOPES,
+} from "../registry/index.js";
 import { logToolInvocation } from "../middleware/tool-logging.js";
 import { handleApiError } from "../services/error-handler.js";
 import { formatToolResult } from "../services/response-formatter.js";
@@ -16,10 +21,8 @@ export function withGuard<T extends Record<string, unknown>>(
   handler: (params: T) => Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }>,
 ): (params: T) => Promise<{ content: { type: "text"; text: string }[]; isError?: boolean }> {
   return async (params: T) => {
-    const baseRequired = TOOL_SCOPES[toolName];
-
     // Deny-by-default: reject unregistered tools before touching auth context
-    if (baseRequired === undefined) {
+    if (!Object.hasOwn(TOOL_SCOPES, toolName)) {
       logToolInvocation(toolName, params, "unknown", { success: false, durationMs: 0 });
       return {
         content: [{
@@ -30,22 +33,17 @@ export function withGuard<T extends Record<string, unknown>>(
       };
     }
 
-    const requiredScopes = getRequiredScopesForCall(toolName, params) ?? baseRequired;
-    const isPublic = requiredScopes.length === 0;
+    const requiredScopes = resolveRequiredScopes(toolName, params);
+    const isPublic = requiredScopes !== undefined && requiredScopes.length === 0;
 
-    // Binary/CSV download tools already enforce strict bounded stream caps (2-5 MB);
-    // give them a matching character ceiling so valid base64/CSV payloads are never sliced mid-encoding.
-    const action = typeof params.action === "string" ? params.action : "";
-    const isBoundedPayloadTool =
-      toolName === "elnora_files_download" ||
-      (toolName === "elnora_orgs_export" && action === "download") ||
-      (toolName === "elnora_credits_usage" && action.endsWith("Csv"));
+    // Resolve canonical output character ceiling (8 MB for binary/archive/CSV downloads, 100K default)
+    const maxChars = resolveMaxOutputChars(toolName, params);
 
     // Token-efficient by default: compact=true unless caller explicitly sets compact=false
     const outputOptions = {
       compact: params.compact !== false,
       fields: typeof params.fields === "string" ? params.fields : undefined,
-      ...(isBoundedPayloadTool ? { maxChars: 8 * 1024 * 1024 } : {}),
+      maxChars,
     };
 
     const ctx = getContext();

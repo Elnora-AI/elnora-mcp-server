@@ -1,13 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createHash } from "node:crypto";
-import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError } from "../services/error-handler.js";
-import { withGuard } from "./with-guard.js";
-import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
-
-const invitationTokenSchema = z.string().length(43).regex(/^[A-Za-z0-9_-]+$/).describe("Invitation token");
+import { registerFromCatalog } from "./registry-mount.js";
 
 /**
  * Organization tools — SystemAdmin-only routes (create/delete/listAll/setStripe) and
@@ -20,59 +16,29 @@ export function registerOrgTools(
   getClient: () => ElnoraApiClient,
   getContext: () => RequestContext,
 ): void {
-  server.registerTool(
-    "elnora_orgs_list",
-    {
-      title: "elnora_orgs_list",
-      description: "List organization(s) visible to the active credential (scoped strictly to the active organization for machine credentials).",
-      inputSchema: { ...OUTPUT_OPTIONS_SCHEMA },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_orgs_list", getContext, async () => {
-      try {
-        const result = await getClient().get("/organizations");
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
-  );
+  registerFromCatalog(server, "elnora_orgs_list", getContext, async () => {
+    try {
+      const result = await getClient().get("/organizations");
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
 
-  server.registerTool(
-    "elnora_orgs_get",
-    {
-      title: "elnora_orgs_get",
-      description: "Get details of an organization.",
-      inputSchema: {
-        orgId: z.string().uuid().describe("Organization UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_orgs_get", getContext, async ({ orgId }) => {
-      try {
-        const result = await getClient().get(`/organizations/${orgId}`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
-  );
+  registerFromCatalog(server, "elnora_orgs_get", getContext, async ({ orgId }: { orgId: string }) => {
+    try {
+      const result = await getClient().get(`/organizations/${orgId}`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_orgs_update",
-    {
-      title: "elnora_orgs_update",
-      description: "Update an organization's name or description.",
-      inputSchema: {
-        orgId: z.string().uuid().describe("Organization UUID"),
-        name: z.string().min(1).max(200).optional().describe("New name"),
-        description: z.string().max(2000).optional().describe("New description"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_orgs_update", getContext, async ({ orgId, name, description }) => {
+    getContext,
+    async ({ orgId, name, description }: { orgId: string; name?: string; description?: string }) => {
       try {
         const body: Record<string, string> = {};
         if (name !== undefined) body.name = name;
@@ -85,44 +51,23 @@ export function registerOrgTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
-  );
-
-  server.registerTool(
-    "elnora_orgs_members",
-    {
-      title: "elnora_orgs_members",
-      description: "List members of an organization.",
-      inputSchema: {
-        orgId: z.string().uuid().describe("Organization UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    withGuard("elnora_orgs_members", getContext, async ({ orgId }) => {
-      try {
-        const result = await getClient().get(`/organizations/${orgId}/members`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
   );
 
-  server.registerTool(
+  registerFromCatalog(server, "elnora_orgs_members", getContext, async ({ orgId }: { orgId: string }) => {
+    try {
+      const result = await getClient().get(`/organizations/${orgId}/members`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
+
+  registerFromCatalog(
+    server,
     "elnora_orgs_directory",
-    {
-      title: "elnora_orgs_directory",
-      description: "Search the member directory of an organization (for sharing files/folders).",
-      inputSchema: {
-        orgId: z.string().uuid().describe("Organization UUID"),
-        query: z.string().max(200).optional().describe("Optional name/email search filter"),
-        q: z.string().max(200).optional().describe("Alias for query"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_orgs_directory", getContext, async ({ orgId, query, q }) => {
+    getContext,
+    async ({ orgId, query, q }: { orgId: string; query?: string; q?: string }) => {
       try {
         const term = query ?? q;
         const result = await getClient().get(`/organizations/${orgId}/members/directory`, term ? { q: term } : undefined);
@@ -130,174 +75,92 @@ export function registerOrgTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
-  );
-
-  server.registerTool(
-    "elnora_orgs_billing",
-    {
-      title: "elnora_orgs_billing",
-      description: "Get billing status for an organization.",
-      inputSchema: {
-        orgId: z.string().uuid().describe("Organization UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    withGuard("elnora_orgs_billing", getContext, async ({ orgId }) => {
-      try {
-        const result = await getClient().get(`/organizations/${orgId}/billing-status`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
   );
 
-  server.registerTool(
-    "elnora_orgs_setDefault",
-    {
-      title: "elnora_orgs_setDefault",
-      description: "Set an organization as your default.",
-      inputSchema: {
-        orgId: z.string().uuid().describe("Organization UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_orgs_setDefault", getContext, async ({ orgId }) => {
-      try {
-        const result = await getClient().put(`/organizations/${orgId}/set-default`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
-  );
+  registerFromCatalog(server, "elnora_orgs_billing", getContext, async ({ orgId }: { orgId: string }) => {
+    try {
+      const result = await getClient().get(`/organizations/${orgId}/billing-status`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
 
-  server.registerTool(
-    "elnora_orgs_invitations",
-    {
-      title: "elnora_orgs_invitations",
-      description: "List pending invitations for an organization.",
-      inputSchema: {
-        orgId: z.string().uuid().describe("Organization UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_orgs_invitations", getContext, async ({ orgId }) => {
-      try {
-        const result = await getClient().get(`/organizations/${orgId}/invitations`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
-  );
+  registerFromCatalog(server, "elnora_orgs_setDefault", getContext, async ({ orgId }: { orgId: string }) => {
+    try {
+      const result = await getClient().put(`/organizations/${orgId}/set-default`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
 
-  server.registerTool(
-    "elnora_orgs_invitationInfo",
-    {
-      title: "elnora_orgs_invitationInfo",
-      description: "Inspect a pending organization invitation by token.",
-      inputSchema: {
-        token: invitationTokenSchema,
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_orgs_invitationInfo", getContext, async ({ token }) => {
-      try {
-        const result = await getClient().get(`/invitations/${encodeURIComponent(token)}`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
-  );
+  registerFromCatalog(server, "elnora_orgs_invitations", getContext, async ({ orgId }: { orgId: string }) => {
+    try {
+      const result = await getClient().get(`/organizations/${orgId}/invitations`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
 
-  server.registerTool(
+  registerFromCatalog(server, "elnora_orgs_invitationInfo", getContext, async ({ token }: { token: string }) => {
+    try {
+      const result = await getClient().get(`/invitations/${encodeURIComponent(token)}`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
+
+  registerFromCatalog(
+    server,
     "elnora_orgs_files",
-    {
-      title: "elnora_orgs_files",
-      description: "List organization-wide files (admin view).",
-      inputSchema: {
-        orgId: z.string().uuid().describe("Organization UUID"),
-        page: z.number().int().min(1).default(1).describe("Page number"),
-        pageSize: z.number().int().min(1).max(100).default(25).describe("Results per page"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_orgs_files", getContext, async ({ orgId, page, pageSize }) => {
+    getContext,
+    async ({ orgId, page, pageSize }: { orgId: string; page?: number; pageSize?: number }) => {
       try {
         const result = await getClient().get(`/organizations/${orgId}/files`, { page, pageSize });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 
-  server.registerTool(
+  registerFromCatalog(
+    server,
     "elnora_orgs_setAutotidy",
-    {
-      title: "elnora_orgs_setAutotidy",
-      description: "Configure Knowledge Base auto-tidy settings for an organization.",
-      inputSchema: {
-        orgId: z.string().uuid().describe("Organization UUID"),
-        enabled: z.boolean().describe("Enable or disable KB auto-tidy"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_orgs_setAutotidy", getContext, async ({ orgId, enabled }) => {
+    getContext,
+    async ({ orgId, enabled }: { orgId: string; enabled: boolean }) => {
       try {
         const result = await getClient().patch(`/organizations/${orgId}/kb-autotidy`, { enabled });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
-  );
-
-  server.registerTool(
-    "elnora_orgs_sso",
-    {
-      title: "elnora_orgs_sso",
-      description: "Read SSO configuration status for an organization (mutations require a signed-in human browser session).",
-      inputSchema: {
-        orgId: z.string().uuid().describe("Organization UUID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    withGuard("elnora_orgs_sso", getContext, async ({ orgId }) => {
-      try {
-        const result = await getClient().get(`/organizations/${orgId}/sso`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
   );
 
-  server.registerTool(
+  registerFromCatalog(server, "elnora_orgs_sso", getContext, async ({ orgId }: { orgId: string }) => {
+    try {
+      const result = await getClient().get(`/organizations/${orgId}/sso`);
+      return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+    }
+  });
+
+  registerFromCatalog(
+    server,
     "elnora_orgs_export",
-    {
-      title: "elnora_orgs_export",
-      description: "Request, check status, or download a compliance data export for an organization (requires orgs:export).",
-      inputSchema: {
-        action: z.enum(["request", "status", "download"]).describe("Export action"),
-        orgId: z.string().uuid().describe("Organization UUID"),
-        jobId: z.string().uuid().optional().describe("Export job UUID (required for status and download)"),
-        reason: z.string().max(500).optional().describe("Audit reason for requesting/downloading the export"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    },
-    withGuard("elnora_orgs_export", getContext, async ({ action, orgId, jobId, reason }) => {
+    getContext,
+    async ({ action, orgId, jobId, reason }: {
+      action: "request" | "status" | "download";
+      orgId: string;
+      jobId?: string;
+      reason?: string;
+    }) => {
       try {
         const client = getClient();
         if (action === "request") {
@@ -350,6 +213,6 @@ export function registerOrgTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    },
   );
 }
