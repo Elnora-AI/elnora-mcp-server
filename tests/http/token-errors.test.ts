@@ -6,6 +6,7 @@ import axios from "axios";
 import { createApp } from "../../src/app.js";
 import { InMemoryTokenStore } from "../../src/auth/in-memory-token-store.js";
 import { InMemoryClientsStore } from "../../src/auth/clients-store.js";
+import { RedisClientsStore } from "../../src/auth/redis-clients-store.js";
 import type { ElnoraConfig } from "../../src/types.js";
 import { httpError, networkError, rejectedRefresh } from "../helpers/fake-platform.js";
 
@@ -233,13 +234,21 @@ describe("POST /token — refresh_token grant errors", () => {
   });
 
   it.each([
-    ["the client", () => vi.spyOn(clientsStore, "getClient")],
-    ["the refresh token", () => vi.spyOn(store, "lockRefresh")],
-  ])("answers a store outage while looking up %s with a retryable 503, and the same refresh token works afterwards", async (_what, lookup) => {
+    ["the client", async () => {
+      const unreachable = new RedisClientsStore("redis://127.0.0.1:1");
+      vi.spyOn(clientsStore, "getClient").mockImplementationOnce((id) => unreachable.getClient(id) as never);
+      return () => unreachable["redis"].disconnect();
+    }],
+    ["the refresh token", async () => {
+      vi.spyOn(store, "lockRefresh").mockRejectedValueOnce(new Error("Connection is closed."));
+      return () => undefined;
+    }],
+  ])("answers a store outage while looking up %s with a retryable 503, and the same refresh token works afterwards", async (_what, breakStore) => {
     const refreshToken = await seedRefreshToken();
-    lookup().mockRejectedValueOnce(new Error("Connection is closed."));
+    const cleanUp = await breakStore();
 
     const outage = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken });
+    cleanUp();
     expect({ status: outage.status, error: outage.body.error, retryAfter: outage.retryAfter }).toEqual({
       status: 503,
       error: "temporarily_unavailable",

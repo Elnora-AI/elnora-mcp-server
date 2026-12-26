@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
 import { Redis } from "ioredis";
+import { TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import { OAuthClientInformationFull } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { CLIENT_SECRET_TTL_SECONDS } from "../constants.js";
+import { logAuthEvent } from "../middleware/tool-logging.js";
 import { validateClientMetadata } from "./client-metadata.js";
 
 const PREFIX_CLIENT = "elnora:mcp:client:";
@@ -30,7 +32,11 @@ export class RedisClientsStore implements OAuthRegisteredClientsStore {
   }
 
   async getClient(clientId: string): Promise<OAuthClientInformationFull | undefined> {
-    const data = await this.redis.get(`${PREFIX_CLIENT}${clientId}`);
+    const data = await this.redis.get(`${PREFIX_CLIENT}${clientId}`).catch(() => {
+      logAuthEvent("client_store_unavailable", "unknown");
+      // Any other error becomes a server_error, on which the MCP client library opens a new browser sign-in.
+      throw new TemporarilyUnavailableError("Client lookup unavailable, please retry");
+    });
     return data ? JSON.parse(data) : undefined;
   }
 

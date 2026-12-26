@@ -1,7 +1,6 @@
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
-import { TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import crypto from "node:crypto";
@@ -112,16 +111,10 @@ export function createApp(
   const issuerUrl = new URL(config.publicUrl);
   const mcpServerUrl = new URL(`${config.publicUrl}/mcp`);
 
-  // A refresh that cannot be answered now is a 503 that says "retry": the SDK would send a 400, which reads as
-  // final, or (when the store fails before the provider is asked) a server_error, on which the MCP client
-  // library drops the grant and opens a new browser sign-in.
-  app.use("/token", (req, res, next) => {
+  // The SDK sends every OAuth error but server_error as a 400, which reads as final. This one means "retry".
+  app.use(["/authorize", "/token", "/revoke"], (_req, res, next) => {
     const json = res.json.bind(res);
     res.json = (body) => {
-      if (body?.error === "server_error" && req.body?.grant_type === "refresh_token") {
-        logAuthEvent("refresh_store_unavailable", "unknown");
-        body = new TemporarilyUnavailableError("Token refresh unavailable, please retry").toResponseObject();
-      }
       if (body?.error === "temporarily_unavailable") res.status(503).setHeader("Retry-After", "5");
       return json(body);
     };
