@@ -23,10 +23,18 @@ export const INVALID_BASE64_ERROR = "Error: content is not valid base64.";
 /** Buffer.from skips characters that are not base64, which would store a damaged file. */
 export function decodeInlineContent(content: string, encoding?: string): Buffer | undefined {
   if (encoding !== "base64") return Buffer.from(content, "utf8");
-  const base64 = content.replace(/^data:[^,]*;base64,/i, "").replace(/\s+/g, "");
+  // A space inside a line is not a line break: the content is plain text, or a "+" got lost on the way.
+  const base64 = content.replace(/^data:[^,]*;base64,/i, "").split(/[\r\n]+/).map((line) => line.trim()).join("");
   return /^[A-Za-z0-9+/_-]*={0,2}$/.test(base64) && base64.replace(/=+$/, "").length % 4 !== 1
     ? Buffer.from(base64, "base64")
     : undefined;
+}
+
+export type BatchUploadItem = { status: string; data?: object };
+
+/** Beside the upload link, where the `fields` option treats it like the link. A failed item has no link. */
+export function withContentType(item: BatchUploadItem, contentType: string): BatchUploadItem {
+  return item?.data ? { ...item, data: { ...item.data, contentType } } : item;
 }
 
 export const INLINE_UPLOAD_LIMIT_ERROR =
@@ -339,10 +347,10 @@ export function registerFileTools(
         try {
           confirmed = await client.post(`/files/${init.fileId}/upload/confirm`, undefined, { params: { versionId: init.versionId } });
         } catch (error) {
-          // The bytes are stored. With the ids the caller can still use elnora_files_confirmUpload.
+          // With the ids the caller can still confirm, unless the platform refused the file and deleted it.
           return {
             content: [{ type: "text" as const, text: JSON.stringify({
-              error: `${handleApiError(error).replace(/^Error:\s*/, "")} The bytes are stored: finish with elnora_files_confirmUpload.`,
+              error: `${handleApiError(error).replace(/^Error:\s*/, "")} Try elnora_files_confirmUpload with these ids. If it says that the file was not found, upload again.`,
               fileId: init.fileId,
               versionId: init.versionId,
             }) }],
@@ -406,7 +414,7 @@ export function registerFileTools(
       let lastError: unknown;
       for (const [folderId, indexes] of groups) {
         try {
-          const answer = await client.post<{ items: object[] }>(
+          const answer = await client.post<{ items: BatchUploadItem[] }>(
             folderId ? `/folders/${folderId}/files/upload/batch` : "/files/upload/batch",
             {
               items: indexes.map((i) => ({
@@ -418,7 +426,7 @@ export function registerFileTools(
             },
           );
           indexes.forEach((i, n) => {
-            results[i] = { ...answer.items[n], contentType: items[i].contentType ?? guessMimeType(items[i].fileName) };
+            results[i] = withContentType(answer.items[n], items[i].contentType ?? guessMimeType(items[i].fileName));
           });
           anyAccepted = true;
         } catch (error) {

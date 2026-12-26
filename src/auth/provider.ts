@@ -9,7 +9,7 @@ import {
   OAuthTokenRevocationRequest,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
-import { InvalidGrantError, InvalidScopeError, InvalidTokenError, ServerError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { InvalidGrantError, InvalidScopeError, InvalidTokenError, ServerError, TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { TokenStore } from "./token-store.js";
 import { ElnoraConfig, TokenRecord, TokenValidation, AuthorizationSession } from "../types.js";
 import { logAuthEvent } from "../middleware/tool-logging.js";
@@ -453,7 +453,8 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     // One refresh of a token at a time: a second one would spend the platform refresh token the first hands out.
     if (!(await this.store.lockRefresh(refreshToken, REFRESH_LOCK_SECONDS))) {
       logAuthEvent("refresh_already_in_progress", client.client_id);
-      throw new ServerError("Token refresh already in progress, please retry");
+      // Not a ServerError: the MCP client library answers that one with a new browser sign-in.
+      throw new TemporarilyUnavailableError("Token refresh already in progress, please retry");
     }
     try {
       return await this.refreshGrant(client, refreshToken, scopes, resource);
@@ -904,13 +905,21 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
         return this.authInfo(token, current);
       }
     }
-    await this.revokeRejectedGrant(
-      token,
-      record.refreshToken,
-      grantId,
-      record.clientId,
-      record.platformRefreshToken,
-    );
+    // A refresh that still runs may have spent the platform refresh token: then the grant is alive.
+    if (!(await this.store.lockRefresh(record.refreshToken, REFRESH_LOCK_SECONDS))) {
+      throw new InvalidTokenError("Access token is being refreshed");
+    }
+    try {
+      await this.revokeRejectedGrant(
+        token,
+        record.refreshToken,
+        grantId,
+        record.clientId,
+        record.platformRefreshToken,
+      );
+    } finally {
+      await this.store.unlockRefresh(record.refreshToken).catch(() => undefined);
+    }
     logAuthEvent("refresh_platform_token_revoked", record.clientId, { path: "in_place" });
     throw new InvalidTokenError("Underlying platform token revoked");
   }

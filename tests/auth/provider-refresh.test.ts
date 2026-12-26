@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { InvalidGrantError, InvalidScopeError, InvalidTokenError, ServerError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { InvalidGrantError, InvalidScopeError, InvalidTokenError, ServerError, TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { ElnoraOAuthProvider } from "../../src/auth/provider.js";
 import { InMemoryTokenStore } from "../../src/auth/in-memory-token-store.js";
 import { InMemoryClientsStore } from "../../src/auth/clients-store.js";
@@ -445,7 +445,7 @@ describe("concurrent use of one grant", () => {
     const first = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
     release();
 
-    expect(await second).toBeInstanceOf(ServerError);
+    expect(await second).toBeInstanceOf(TemporarilyUnavailableError);
     await expect(provider.exchangeRefreshToken(client, first.refresh_token!)).resolves.toBeDefined();
   });
 
@@ -461,8 +461,24 @@ describe("concurrent use of one grant", () => {
 
     const first = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
 
-    expect(second).toBeInstanceOf(ServerError);
+    expect(second).toBeInstanceOf(TemporarilyUnavailableError);
     await expect(provider.verifyAccessToken(first.access_token)).resolves.toMatchObject({ token: first.access_token });
+  });
+
+  it("does not revoke the grant when a tool call wants to renew it while the platform's answer to a refresh is on its way", async () => {
+    const { client, tokens } = await signIn();
+    platform.expireAccessTokens();
+    let toolCall: unknown;
+    platform.intercept(async (proceed) => {
+      const response = await proceed();
+      toolCall = await provider.verifyAccessToken(tokens.access_token).catch((error: unknown) => error);
+      return response;
+    });
+
+    const renewed = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+
+    expect(toolCall).toBeInstanceOf(InvalidTokenError);
+    await expect(provider.verifyAccessToken(renewed.access_token)).resolves.toMatchObject({ token: renewed.access_token });
   });
 
   it("keeps the grant when a store read fails right after the platform renewed it", async () => {

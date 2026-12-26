@@ -5,6 +5,7 @@ import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError, isRateLimited } from "../services/error-handler.js";
 import { withGuard } from "./with-guard.js";
+import { type BatchUploadItem, withContentType } from "./files.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 import { isHazardFilename, guessMimeType, extractExtension } from "../lib/formats.generated.js";
 
@@ -660,8 +661,8 @@ export function registerFolderTools(
           contentType: i.contentType ?? guessMimeType(i.fileName),
           ...(i.taskId ? { taskId: i.taskId } : {}),
         }));
-        const result = await getClient().post<{ items: object[] }>(`/folders/${folderId}/files/upload/batch`, { items: prepared });
-        const started = result.items.map((item, i) => ({ ...item, contentType: prepared[i].contentType }));
+        const result = await getClient().post<{ items: BatchUploadItem[] }>(`/folders/${folderId}/files/upload/batch`, { items: prepared });
+        const started = result.items.map((item, i) => withContentType(item, prepared[i].contentType));
         return { content: [{ type: "text" as const, text: JSON.stringify({ ...result, items: started }) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };

@@ -135,7 +135,7 @@ describe("uploads into a Knowledge Base folder", () => {
       [`/folders/${FOLDER_2}/files/upload/batch`, ["c.csv"]],
     ]);
     expect(json(result).items).toEqual(
-      ["a.csv", "b.csv", "c.csv", "d.csv"].map((name) => ({ status: "success", data: { fileId: `id-${name}` }, contentType: "text/csv" })),
+      ["a.csv", "b.csv", "c.csv", "d.csv"].map((name) => ({ status: "success", data: { fileId: `id-${name}`, contentType: "text/csv" } })),
     );
   });
 
@@ -147,6 +147,7 @@ describe("uploads into a Knowledge Base folder", () => {
     ],
   };
   const started = { items: [{ status: "success", data: { fileId: FILE_ID } }] };
+  const startedItem = { status: "success", data: { fileId: FILE_ID, contentType: "text/csv" } };
 
   it("a payment refusal is an error, not a list of failed items", async () => {
     const { client, invoke } = makeServerWithSpyClient();
@@ -170,9 +171,9 @@ describe("uploads into a Knowledge Base folder", () => {
 
     expect(result.isError).toBeUndefined();
     expect(json(result).items).toEqual([
-      { ...started.items[0], contentType: "text/csv" },
+      startedItem,
       { status: "failed", fileName: "b.csv", error: "Error: Permission denied. No write access to this folder." },
-      { ...started.items[0], contentType: "text/csv" },
+      startedItem,
     ]);
   });
 
@@ -184,7 +185,7 @@ describe("uploads into a Knowledge Base folder", () => {
 
     expect(client.post).toHaveBeenCalledTimes(2);
     expect(json(result).items).toEqual([
-      { ...started.items[0], contentType: "text/csv" },
+      startedItem,
       { status: "failed", fileName: "b.csv", error: expect.stringMatching(/^Error: /) },
       { status: "failed", fileName: "c.csv", error: "Not attempted" },
     ]);

@@ -6,6 +6,11 @@ import { handleApiError } from "../services/error-handler.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
+function shortRates(rates: unknown): Record<string, unknown> {
+  const { input, output } = (rates ?? {}) as Record<string, unknown>;
+  return { input, output };
+}
+
 /**
  * Consolidated Models tool — covers all 10 machine-callable model settings endpoints.
  * Org model policy, funding mode, and approval resolutions are browser-only.
@@ -75,7 +80,7 @@ export function registerModelTools(
                 totalCount: models.length,
                 shownCount: filtered.length,
                 compact: true,
-                hint: "rates are USD per million tokens; with priceFrom the cheapest host's. Pass compact=false with q or author for host prices and all fields.",
+                hint: "rates are USD per million tokens, input and output only; with priceFrom the cheapest host's. Pass compact=false with q or author for every price and all fields.",
                 models: filtered.map((m) => ({
                   id: m.id,
                   name: m.name,
@@ -85,8 +90,9 @@ export function registerModelTools(
                   contextLength: m.context_length ?? m.contextLength,
                   zdr: m.zdr,
                   roads: m.roads,
-                  rates: m.rates,
-                  unitPrices: m.unit_prices,
+                  // The whole price list of every model is over the size limit.
+                  rates: shortRates(m.rates),
+                  ...(Array.isArray(m.unit_prices) && m.unit_prices.length > 0 ? { unitPrices: m.unit_prices } : {}),
                   priceFrom: m.price_from ?? m.priceFrom,
                   ...(Array.isArray(m.off_reasons) && m.off_reasons.length > 0 ? { offReasons: m.off_reasons } : {}),
                 })),

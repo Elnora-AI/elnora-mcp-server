@@ -1148,14 +1148,16 @@ describe("RedisTokenStore — cluster-mode CROSSSLOT safety & concurrency races"
       expect(await store.getRefreshIndex(r3.refreshToken)).toBe(r3.accessToken);
     });
 
-    it("still wins when the Redis client sends the claim twice because the first reply was lost", async () => {
+    it.each(["claim", "retire"])("still wins when the Redis client sends the script to %s refresh:{old} twice because the first reply was lost", async (step) => {
       const r1 = makeRecord({ grantId: "g-resend", accessToken: "acc-1", refreshToken: "ref-1" });
       const r2 = makeRecord({ grantId: "g-resend", accessToken: "acc-2", refreshToken: "ref-2" });
       await store.setTokenRecord(r1.accessToken, r1, 3600);
       await store.setRefreshIndex(r1.refreshToken, r1.accessToken, 3600);
 
       const send = redis.call.bind(redis);
-      vi.spyOn(redis, "call").mockImplementationOnce(async (command, ...args) => {
+      const call = vi.spyOn(redis, "call");
+      if (step === "retire") call.mockImplementationOnce(send);
+      call.mockImplementationOnce(async (command, ...args) => {
         await send(command, ...args);
         return send(command, ...args);
       });
@@ -1163,6 +1165,20 @@ describe("RedisTokenStore — cluster-mode CROSSSLOT safety & concurrency races"
       expect(await store.rotateGrantAtomically(r1.accessToken, r1.refreshToken, "g-resend", r2, 3600)).toBe(true);
       expect(await store.getRefreshIndex(r2.refreshToken)).toBe(r2.accessToken);
       expect(redis.rawHas("elnora:mcp:refresh:ref-1")).toBe(false);
+      expect(redis.evalHistory).toHaveLength(3);
+    });
+
+    it("gets the refresh lock when the Redis client sends the command twice because the first reply was lost", async () => {
+      const send = redis.set.bind(redis);
+      vi.spyOn(redis, "set").mockImplementationOnce(async (...args: Parameters<typeof send>) => {
+        await send(...args);
+        return send(...args);
+      });
+
+      expect(await store.lockRefresh("ref-1", 60)).toBe(true);
+      expect(await store.lockRefresh("ref-1", 60)).toBe(false);
+      await store.unlockRefresh("ref-1");
+      expect(await store.lockRefresh("ref-1", 60)).toBe(true);
     });
 
     it.each([

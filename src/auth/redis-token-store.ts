@@ -395,7 +395,10 @@ export class RedisTokenStore implements TokenStore {
   }
 
   async lockRefresh(refreshToken: string, ttlSeconds: number): Promise<boolean> {
-    return (await this.redis.set(`${PREFIX_REFRESH_LOCK}${refreshToken}`, "1", "EX", ttlSeconds, "NX")) === "OK";
+    const key = `${PREFIX_REFRESH_LOCK}${refreshToken}`;
+    const id = crypto.randomUUID();
+    // The Redis client sends the SET again when its reply was lost: then the lock it finds is our own.
+    return (await this.redis.set(key, id, "EX", ttlSeconds, "NX")) === "OK" || (await this.redis.get(key)) === id;
   }
 
   async unlockRefresh(refreshToken: string): Promise<void> {
@@ -645,7 +648,13 @@ export class RedisTokenStore implements TokenStore {
       // 8. IMMEDIATELY retire refresh:{oldRefreshToken} via single-key CAS Lua (only if still our
       // claimId and lease is unexpired), BEFORE deleting oldAccessToken or writing non-provisional
       // lineage.
-      finalized = await this.finalizeRefreshClaim(oldRefreshToken, claimId, Date.now());
+      // The Redis client sends the script again when its reply was lost: then the index is already gone. A worker
+      // that took over the claim, or a revocation, would have deleted token:{newAccessToken} as well.
+      finalized =
+        (await this.finalizeRefreshClaim(oldRefreshToken, claimId, Date.now())) ||
+        ((await this.redis.exists(`${PREFIX_REFRESH}${oldRefreshToken}`)) === 0 &&
+          (await this.redis.exists(`${PREFIX_TOKEN}${newRecord.accessToken}`)) === 1 &&
+          Date.now() < pendingClaim.leaseUntil);
     } catch (err) {
       const cleanupResults = await Promise.allSettled([
         this.deleteRefreshIndex(newRecord.refreshToken),

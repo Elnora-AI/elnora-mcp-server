@@ -21,6 +21,9 @@ const FILTERS_BY_ACTION: Record<string, readonly (typeof USAGE_FILTERS)[number][
 /** These return groups or a whole window. The platform drops cursor and limit without a word. */
 const NO_PAGING = ["query", "queryCsv", "activityCsv", "myQuery", "myQueryCsv", "myActivityCsv"];
 
+/** Only these return groups. The platform ignores top in the other ones. */
+const GROUPED = ["query", "queryCsv", "myQuery", "myQueryCsv"];
+
 /**
  * Consolidated Credits, Usage Ledger, Saved Views & Limits tool — covers all 26 machine-callable
  * credit, usage and limit endpoints in 1 compact tool.
@@ -107,6 +110,12 @@ export function registerCreditsUsageTools(
         if (NO_PAGING.includes(p.action) && (p.limit !== undefined || p.cursor !== undefined)) {
           return {
             content: [{ type: "text" as const, text: `Error: 'limit' and 'cursor' do not work with action '${p.action}'. Use 'top' for the number of groups in a query, or a shorter window.` }],
+            isError: true,
+          };
+        }
+        if (p.top !== undefined && !GROUPED.includes(p.action)) {
+          return {
+            content: [{ type: "text" as const, text: `Error: 'top' does not work with action '${p.action}', only with ${GROUPED.join(", ")}.` }],
             isError: true,
           };
         }

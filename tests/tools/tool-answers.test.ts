@@ -39,11 +39,22 @@ describe("presigned uploads name the Content-Type the link was signed for", () =
     expect(answer.contentType).toBe(client.post.mock.calls[0][1].contentType);
     expect(tools[name].description).toContain("Content-Type");
   });
+  it("tasks_renderedUpload says that a new version takes the type that is sent", () => {
+    expect(make().tools["elnora_tasks_renderedUpload"].inputSchema.shape.contentType.description).toContain("new version of an existing file");
+  });
   it.each([["elnora_files_uploadBatch", {}], ["elnora_folders_uploadBatch", { folderId: ID }]])("%s", async (name, extra) => {
     const { client, tools, invoke } = make();
-    client.post.mockResolvedValue({ items: [{ status: "success", data: init }, { status: "error", errors: ["no"] }] });
-    const answer = json(await invoke(name, { ...extra, items: [{ fileName: "a.pdf", fileSizeBytes: 9 }, { fileName: "b.csv", fileSizeBytes: 9 }] }));
-    expect(answer.items[0].contentType).toBe("application/pdf");
+    const failed = { status: "failed", fileName: "c.txt", error: "no" };
+    client.post.mockResolvedValue({ items: [{ status: "success", data: init }, { status: "success", data: init }, failed] });
+    const items = ["a.pdf", "b.csv", "c.txt"].map((fileName) => ({ fileName, fileSizeBytes: 9 }));
+    const started = [
+      { status: "success", data: { ...init, contentType: "application/pdf" } },
+      { status: "success", data: { ...init, contentType: "text/csv" } },
+      failed,
+    ];
+    expect(json(await invoke(name, { ...extra, items })).items).toEqual(started);
+    // The names of the inner fields do not cost the ids and links of uploads that were started.
+    expect(json(await invoke(name, { ...extra, items, fields: "fileId,versionId,uploadUrl,contentType" })).result.items).toEqual(started);
     expect(tools[name].description).toContain("Content-Type");
   });
 });
@@ -52,7 +63,10 @@ describe("a lost answer is not a reason to send again", () => {
   const cases: [string, unknown, boolean][] = [
     ["timeout", axiosError(undefined, "ECONNABORTED"), true],
     ["reset", axiosError(undefined, "ECONNRESET"), true],
+    ["500", axiosError(500), true],
+    ["502", axiosError(502), true],
     ["504", axiosError(504), true],
+    ["no connection", axiosError(undefined, "ECONNREFUSED"), false],
     ["409 run in progress", axiosError(409, undefined, { messages: ["busy"] }), false],
     ["503 not taken", axiosError(503, undefined, { errorCode: "AGENT_UNAVAILABLE", messages: ["Elnora is restarting."] }), false],
   ];
@@ -76,7 +90,7 @@ describe("a lost answer is not a reason to send again", () => {
 
 it("generate names every way a run ends", () => {
   const { tools } = make();
-  expect(tools["elnora_protocols_generate"].description).toMatch(/isRunning.*awaiting_input.*awaiting_approval.*error/s);
+  expect(tools["elnora_protocols_generate"].description).toMatch(/isRunning.*partial, stop_reason or run_pause.*awaiting_input.*awaiting_approval.*error/s);
 });
 
 it("files_list says when older files were not looked at", async () => {
@@ -105,7 +119,11 @@ it("tasks_attachments points at fileReferences", () => {
 
 describe("base64 content is checked", () => {
   const pdf = Buffer.from("%PDF-1.4 test");
-  it.each(["This is not base64, it is text!", "abc=def", "JVBERi0xLjQ*"])("refuses %s", async (content) => {
+  it.each([
+    "This is not base64, it is text!", "abc=def", "JVBERi0xLjQ*",
+    "hello world this is my protocol",
+    Buffer.from([1, 2, 3, 0xfb, 0xef, 0xbe, 1, 2, 3]).toString("base64").replace(/\+/g, " "),
+  ])("refuses %s", async (content) => {
     for (const [name, args] of [
       ["elnora_files_uploadContent", { fileName: "a.pdf", content, encoding: "base64" }],
       ["elnora_bulk", { action: "filesUploadContent", concurrency: 1, uploads: [{ fileName: "a.pdf", content, encoding: "base64" }] }],
@@ -120,6 +138,7 @@ describe("base64 content is checked", () => {
   it.each([
     ["a data: URI", `data:application/pdf;base64,${pdf.toString("base64")}`],
     ["line breaks", pdf.toString("base64").replace(/(.{8})/g, "$1\n")],
+    ["indented lines", `\n  ${pdf.toString("base64").replace(/(.{8})/g, "$1 \r\n  ")}\n`],
     ["URL-safe, no padding", pdf.toString("base64url")],
   ])("takes %s", async (_n, content) => {
     const { client, invoke } = make();
@@ -129,20 +148,38 @@ describe("base64 content is checked", () => {
   });
 });
 
-it("a failed confirm keeps the ids", async () => {
+it.each([
+  [503, {}],
+  [403, { messages: ["Connect your account to save here."] }],
+])("a failed confirm (%s) keeps the ids and does not claim that the bytes are stored", async (status, data) => {
   const { client, invoke } = make();
-  client.post.mockResolvedValueOnce({ fileId: ID, versionId: V, uploadUrl: "u" }).mockRejectedValueOnce(axiosError(503));
+  client.post.mockResolvedValueOnce({ fileId: ID, versionId: V, uploadUrl: "u" }).mockRejectedValueOnce(axiosError(status, undefined, data));
   const r = await invoke("elnora_files_uploadContent", { fileName: "a.md", content: "x", encoding: "utf8" });
   expect(r.isError).toBe(true);
   expect(json(r)).toMatchObject({ fileId: ID, versionId: V, error: expect.stringContaining("elnora_files_confirmUpload") });
+  expect(json(r).error).toContain("upload again");
+  expect(json(r).error).not.toContain("are stored");
 });
 
-it("the short catalogue keeps the rates", async () => {
+it("the short catalogue keeps the main rates and the unit prices, and a long one stays whole", async () => {
   const { client, invoke } = make();
-  client.get.mockResolvedValue({ models: [{ id: "m", name: "M", enabled: true, price_from: true, rates: { input: 3, output: 15 }, unit_prices: null, host_prices: [{}] }] });
+  client.get.mockResolvedValue({ models: [{ id: "m", name: "M", enabled: true, price_from: true, rates: { input: 3, output: 15, web_search: 0.01 }, unit_prices: ["$0.04/image"], host_prices: [{}] }] });
   const answer = json(await invoke("elnora_models", { action: "catalogue" }));
+  // web_search has another unit than the hint names.
   expect(answer.models[0].rates).toEqual({ input: 3, output: 15 });
+  expect(answer.models[0].unitPrices).toEqual(["$0.04/image"]);
   expect(answer.hint).toContain("compact=false");
+
+  const model = {
+    id: "some-maker/model-12.5-preview", name: "Some Maker: Model 12.5", author: "some-maker", enabled: false,
+    classes: ["chat", "reasoning", "vision_in"], context_length: 1000000, zdr: false, roads: ["direct", "openrouter"], price_from: false,
+    off_reasons: ["zdr"], unit_prices: [],
+    rates: { input: "10", output: "50", cache_read: "0.25", cache_write: "12.5", cache_write_1h: "20", web_search: "0.01" },
+  };
+  client.get.mockResolvedValue({ models: Array.from({ length: 315 }, () => model) });
+  const long = json(await invoke("elnora_models", { action: "catalogue" }));
+  expect(long.models).toHaveLength(315);
+  expect(long.hint).toContain("compact=false");
 });
 
 describe("usage: limit and cursor", () => {
@@ -160,6 +197,17 @@ describe("usage: limit and cursor", () => {
     expect(tools["elnora_credits_usage"].inputSchema.safeParse({ action: "query", top: 3 }).data).toMatchObject({ top: 3 });
     await invoke("elnora_credits_usage", { action: "query", groupBy: "model", userId: 7, top: 3 });
     expect(client.get).toHaveBeenCalledWith("/usage/query", { by: "model", groupBy: "model", member: 7, top: 3 });
+  });
+});
+
+describe("usage: top", () => {
+  it.each(["summary", "events", "eventsCsv", "activity", "activityCsv", "myActivity", "myActivityCsv"])("%s refuses top", async (action) => {
+    const { client, invoke } = make();
+    const r = await invoke("elnora_credits_usage", { action, top: 3 });
+    expect(r.isError).toBe(true);
+    expect(r.content[0].text).toContain("'top' does not work");
+    expect(client.get).not.toHaveBeenCalled();
+    expect(client.getBytes).not.toHaveBeenCalled();
   });
 });
 

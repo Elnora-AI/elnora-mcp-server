@@ -213,6 +213,15 @@ describe("ElnoraApiClient", () => {
       );
       expect(result).toEqual({ response: "AI reply" });
     });
+
+    it("posts the time zone with the message", async () => {
+      mockPost.mockResolvedValueOnce({ data: {} });
+      const client = new ElnoraApiClient({ apiUrl: "https://api.test.com" }, "token");
+
+      await client.sendMessage("task-id", "Hello", undefined, "Europe/Tallinn");
+
+      expect(mockPost.mock.calls[0][1]).toEqual({ content: "Hello", clientTimeZone: "Europe/Tallinn" });
+    });
   });
 
   describe("uploadFile", () => {

@@ -37,7 +37,7 @@ npm install
 npx tsx watch --env-file=.env src/index.ts
 ```
 
-Wait for `listening on :3100`.
+Wait for `Elnora MCP server running on http://0.0.0.0:3100/mcp`.
 
 ## 4. Smoke-test via MCP Inspector
 
