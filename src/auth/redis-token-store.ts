@@ -1,5 +1,5 @@
 import { Redis } from "ioredis";
-import { AuthorizationSession, CachedApiKeyValidationResult, ApiKeyValidationResult, TokenRecord } from "../types.js";
+import { AuthorizationSession, CachedApiKeyValidationResult, ApiKeyValidationResult, TokenRecord, TokenValidation } from "../types.js";
 import { TokenStore } from "./token-store.js";
 
 // Redis key prefixes — tokens are base64url strings (already URL-safe, fixed-length)
@@ -40,7 +40,7 @@ return 1
  * - elnora:mcp:session:{authCode}       → JSON AuthorizationSession (5 min TTL)
  * - elnora:mcp:token:{accessToken}      → JSON TokenRecord (30 day TTL)
  * - elnora:mcp:refresh:{refreshToken}   → accessToken (30 day TTL)
- * - elnora:mcp:vcache:{accessToken}     → epoch seconds (30 sec TTL)
+ * - elnora:mcp:vcache:{accessToken}     → JSON TokenValidation (30 sec TTL)
  * - elnora:mcp:apikey-vcache:{keyHash}  → JSON validated identity/scopes (90 sec TTL)
  *
  * Tokens used as key suffixes are base64url-encoded crypto.randomBytes(32).
@@ -124,13 +124,20 @@ export class RedisTokenStore implements TokenStore {
   }
 
   // --- Validation cache ---
-  async getValidationCache(accessToken: string): Promise<number | undefined> {
+  async getValidationCache(accessToken: string): Promise<TokenValidation | undefined> {
     const data = await this.redis.get(`${PREFIX_VCACHE}${accessToken}`);
-    return data ? parseInt(data, 10) : undefined;
+    if (!data) return undefined;
+    try {
+      const entry = JSON.parse(data) as TokenValidation | number | null;
+      // Earlier versions stored a plain number: ignore it and force re-validation.
+      return typeof entry === "object" && typeof entry?.checkedAt === "number" ? entry : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
-  async setValidationCache(accessToken: string, epochSeconds: number, ttlSeconds: number): Promise<void> {
-    await this.redis.set(`${PREFIX_VCACHE}${accessToken}`, epochSeconds.toString(), "EX", ttlSeconds);
+  async setValidationCache(accessToken: string, validation: TokenValidation, ttlSeconds: number): Promise<void> {
+    await this.redis.set(`${PREFIX_VCACHE}${accessToken}`, JSON.stringify(validation), "EX", ttlSeconds);
   }
 
   async deleteValidationCache(accessToken: string): Promise<void> {

@@ -6,10 +6,22 @@ import { handleApiError } from "../services/error-handler.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
+const USAGE_FILTERS = [
+  "range", "from", "to", "tz", "granularity", "by", "groupBy", "metric",
+  "model", "provider", "category", "userId", "cursor", "limit",
+] as const;
+
+/** The only filters these actions apply. The platform drops any other one without a word. */
+const FILTERS_BY_ACTION: Record<string, readonly (typeof USAGE_FILTERS)[number][] | undefined> = {
+  summary: ["from", "to", "granularity", "groupBy", "tz"],
+  events: ["from", "to", "cursor", "limit"],
+  eventsCsv: ["from", "to"],
+};
+
 /**
  * Consolidated Credits, Usage Ledger, Saved Views & Limits tool — covers all 26 machine-callable
- * endpoints across CreditsController, UsageController, and LimitsController in 1 compact tool.
- * Money/card/auto-top-up/limits mutations remain InteractiveUserOnly on the platform backend.
+ * credit, usage and limit endpoints in 1 compact tool.
+ * Money, card, auto-top-up and limit changes are browser-only.
  */
 export function registerCreditsUsageTools(
   server: McpServer,
@@ -21,7 +33,7 @@ export function registerCreditsUsageTools(
     {
       title: "elnora_credits_usage",
       description:
-        "Inspect credits, billing status, spend limits, usage ledger/activity/CSV exports (usage:read) and manage saved usage views (usage:write).",
+        "Inspect credits, billing status, spend limits, usage ledger/activity/CSV exports (usage:read) and manage saved usage views (usage:write). In limits and myLimits, a limit that is left out means no limit.",
       inputSchema: {
         action: z.enum([
           "balance",
@@ -55,9 +67,10 @@ export function registerCreditsUsageTools(
         range: z.string().max(40).optional().describe("Preset window (today, last_7_days, last_30_days, this_month, etc.)"),
         from: z.string().max(40).optional().describe("ISO-8601 start date/time"),
         to: z.string().max(40).optional().describe("ISO-8601 end date/time"),
+        tz: z.string().max(64).optional().describe("IANA time zone name for days and presets, e.g. Europe/Tallinn"),
         granularity: z.string().max(20).optional().describe("Bucket granularity (auto/hour/day/week/month/none)"),
-        by: z.string().max(60).optional().describe("Grouping dimension for query/activity (model/service/member/category/task)"),
-        groupBy: z.string().max(60).optional().describe("Grouping dimension (summary) or alias for 'by'"),
+        by: z.string().max(60).optional().describe("Grouping for query/activity: section, group, item, model, provider, route, role, member, task, paid_by, paid_from or outcome"),
+        groupBy: z.string().max(60).optional().describe("Grouping for summary: category, kind, biller, item, member or task. In other actions an alias for 'by'"),
         metric: z.string().max(40).optional().describe("Ranking metric (credits_used/calls/input_tokens/output_tokens/etc.)"),
         model: z.string().max(120).optional().describe("Filter by model ID"),
         provider: z.string().max(60).optional().describe("Filter by provider"),
@@ -71,26 +84,40 @@ export function registerCreditsUsageTools(
         position: z.number().int().optional().describe("Display order (createView/updateView)"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     withGuard("elnora_credits_usage", getContext, async (p) => {
       try {
         const client = getClient();
-        const qParams: Record<string, string | number | undefined> = {
-          range: p.range,
-          from: p.from,
-          to: p.to,
-          granularity: p.granularity,
-          by: p.by ?? p.groupBy,
-          groupBy: p.groupBy,
-          metric: p.metric,
-          model: p.model,
-          provider: p.provider,
-          category: p.category,
-          member: p.userId,
-          cursor: p.cursor,
-          limit: p.limit,
-        };
+        const ownFilters = FILTERS_BY_ACTION[p.action];
+        const dropped = ownFilters && USAGE_FILTERS.find((name) => p[name] !== undefined && !ownFilters.includes(name));
+        if (dropped) {
+          return {
+            content: [{
+              type: "text" as const,
+              text: `Error: '${dropped}' does not work with action '${p.action}'. Use action 'query' for totals or 'activity' for rows.`,
+            }],
+            isError: true,
+          };
+        }
+        const qParams: Record<string, string | number | undefined> = ownFilters
+          ? Object.fromEntries(ownFilters.map((name) => [name, p[name]]))
+          : {
+              range: p.range,
+              from: p.from,
+              to: p.to,
+              tz: p.tz,
+              granularity: p.granularity,
+              by: p.by ?? p.groupBy,
+              groupBy: p.groupBy,
+              metric: p.metric,
+              model: p.model,
+              provider: p.provider,
+              category: p.category,
+              member: p.userId,
+              cursor: p.cursor,
+              limit: p.limit,
+            };
         const needId = (): string => {
           if (!p.id) throw new Error(`id is required for action '${p.action}'.`);
           return p.id;

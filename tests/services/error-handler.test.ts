@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { AxiosError, AxiosHeaders } from "axios";
-import { handleApiError } from "../../src/services/error-handler.js";
+import { handleApiError, isRateLimited } from "../../src/services/error-handler.js";
 
 function makeAxiosError(
   status: number,
@@ -147,5 +147,47 @@ describe("handleApiError", () => {
   it("uses String() fallback for non-Error values", () => {
     const result = handleApiError("raw string error");
     expect(result).toContain("raw string error");
+  });
+
+  it("shows field errors of a validation answer", () => {
+    const title = "One or more validation errors occurred.";
+    expect(handleApiError(makeAxiosError(400, { title, status: 400, errors: { Title: ["Too long."] } }))).toBe(
+      "Error: Invalid request. Title: Too long.",
+    );
+    expect(
+      handleApiError(makeAxiosError(400, { title, errors: { Title: ["Too long.", "Bad start."], "": ["A body is required."], Other: "x" } })),
+    ).toBe("Error: Invalid request. Title: Too long.; Title: Bad start.; A body is required.");
+    expect(handleApiError(makeAxiosError(400, { title, errors: {} }))).toBe("Error: Invalid request. Check your parameters.");
+  });
+
+  it("scrubs and caps field errors", () => {
+    const leakedKey = "elnora_live_secretTokenValue1234567890";
+    const result = handleApiError(makeAxiosError(400, { errors: { Key: [`${leakedKey} is not valid`], Name: ["x".repeat(500)] } }));
+    expect(result).not.toContain(leakedKey);
+    expect(result.length).toBeLessThanOrEqual("Error: Invalid request. ".length + 400);
+  });
+
+  it.each([
+    [409, "run_elsewhere", "Error: Conflict. The run cannot be reached at this moment. Try again in a second."],
+    [503, "owner_unavailable", "Error: API request failed (503). The run could not be checked at this moment. Try again in a second."],
+    [503, "run_state_unavailable", "Error: API request failed (503). The run could not be checked at this moment. Try again in a second."],
+    [409, "another_code", "Error: Conflict. another_code"],
+  ])("tells the caller to try again when the run is elsewhere: %i %s", (status, code, expected) => {
+    expect(handleApiError(makeAxiosError(status, { error: code }))).toBe(expected);
+  });
+
+  it("a bare 404 keeps the advice", () => {
+    expect(handleApiError(makeAxiosError(404, { title: "Not Found", status: 404 }))).toBe(
+      "Error: Resource not found. Check the ID is correct.",
+    );
+  });
+});
+
+describe("isRateLimited", () => {
+  it("is true only for a 429 answer", () => {
+    expect(isRateLimited(makeAxiosError(429))).toBe(true);
+    expect(isRateLimited(makeAxiosError(503))).toBe(false);
+    expect(isRateLimited(makeAxiosNetworkError("ECONNABORTED"))).toBe(false);
+    expect(isRateLimited(new Error("429"))).toBe(false);
   });
 });

@@ -1,8 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import axios from "axios";
 import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
-import { handleApiError } from "../services/error-handler.js";
+import { handleApiError, isRateLimited } from "../services/error-handler.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 import { isHazardFilename, guessMimeType, extractExtension } from "../lib/formats.generated.js";
@@ -59,7 +60,8 @@ export function registerFolderTools(
     "elnora_folders_tree",
     {
       title: "elnora_folders_tree",
-      description: "Walk the Knowledge Base folder hierarchy up to maxDepth (bounded for token efficiency).",
+      description:
+        "Walk the Knowledge Base folder hierarchy up to maxDepth and 200 folders. childrenNotLoaded marks a folder whose subfolders were not read (it may have none). depthLimited: maxDepth stopped the walk there. truncated: the folder cap, the request limit or a lost connection left something out.",
       inputSchema: {
         rootFolderId: z.string().uuid().optional().describe("Start from this folder UUID (omit for all roots)"),
         maxDepth: z.number().int().min(1).max(6).default(3).describe("Maximum recursion depth (1-6, default 3)"),
@@ -70,52 +72,93 @@ export function registerFolderTools(
     withGuard("elnora_folders_tree", getContext, async ({ rootFolderId, maxDepth }) => {
       try {
         const client = getClient();
+        client.stopOnRateLimit();
         const MAX_NODES = 200;
         const CONCURRENCY = 6;
+
+        type FolderNode = {
+          id: string;
+          name?: string;
+          kind?: string;
+          children?: FolderNode[];
+          childrenNotLoaded?: boolean;
+          truncated?: boolean;
+          error?: string;
+        };
+
         let visited = 0;
+        let stopped = false;
+        let truncated = false;
+        let depthLimited = false;
+        let rateLimited = false;
 
-        type FolderNode = { id: string; name?: string; kind?: string; children?: FolderNode[] };
+        const take = (folders: FolderNode[]): FolderNode[] => {
+          const kept = folders.slice(0, MAX_NODES - visited).map(({ id, name, kind }) => ({ id, name, kind }));
+          visited += kept.length;
+          if (kept.length < folders.length) truncated = true;
+          return kept;
+        };
 
-        const mapConcurrent = async <T, R>(items: T[], fn: (item: T) => Promise<R>): Promise<R[]> => {
-          const results = new Array<R>(items.length);
-          let next = 0;
-          const worker = async () => {
-            while (true) {
-              const i = next++;
-              if (i >= items.length) return;
-              results[i] = await fn(items[i]);
+        const loadChildren = async (node: FolderNode): Promise<void> => {
+          try {
+            const children = (await client.get<FolderNode[]>(`/folders/${node.id}/children`)) || [];
+            const kept = take(children);
+            if (kept.length > 0) node.children = kept;
+            if (kept.length < children.length) {
+              if (kept.length > 0) node.truncated = true;
+              else node.childrenNotLoaded = true;
             }
-          };
-          await Promise.all(Array.from({ length: Math.min(CONCURRENCY, items.length) }, worker));
-          return results;
+          } catch (error) {
+            if (!axios.isAxiosError(error) || error.response?.status === 401 || node.id === rootFolderId) {
+              stopped = true;
+              throw error;
+            }
+            node.childrenNotLoaded = true;
+            if (isRateLimited(error)) rateLimited = true;
+            else node.error = handleApiError(error);
+            // Without an answer every further folder could take a full timeout.
+            if (rateLimited || !error.response) stopped = true;
+          }
         };
 
-        const walk = async (folderId: string, depth: number): Promise<FolderNode[]> => {
-          if (depth >= maxDepth || visited >= MAX_NODES) return [];
-          const children = (await client.get<FolderNode[]>(`/folders/${folderId}/children`)) || [];
-          const remaining = Math.max(0, MAX_NODES - visited);
-          const slice = children.slice(0, remaining);
-          visited += slice.length;
-          return mapConcurrent(slice, async (child) => {
-            const sub = depth + 1 < maxDepth && visited < MAX_NODES ? await walk(child.id, depth + 1) : [];
-            return { id: child.id, name: child.name, kind: child.kind, ...(sub.length > 0 ? { children: sub } : {}) };
-          });
+        // Level by level, so that one queue of CONCURRENCY calls serves the whole walk.
+        const walk = async (start: FolderNode[]): Promise<void> => {
+          let level = start;
+          for (let depth = 0; level.length > 0; depth++) {
+            if (depth >= maxDepth) {
+              for (const node of level) node.childrenNotLoaded = true;
+              depthLimited = true;
+              return;
+            }
+            const queue = [...level];
+            const worker = async () => {
+              for (let node = queue.shift(); node; node = queue.shift()) {
+                if (!stopped && visited < MAX_NODES) {
+                  await loadChildren(node);
+                } else {
+                  node.childrenNotLoaded = true;
+                  truncated = true;
+                }
+              }
+            };
+            await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+            level = level.flatMap((node) => node.children ?? []);
+          }
         };
 
+        let tree: Record<string, unknown>;
         if (rootFolderId) {
-          const root = await client.get<FolderNode>(`/folders/${rootFolderId}`);
-          const children = await walk(rootFolderId, 0);
-          return { content: [{ type: "text" as const, text: JSON.stringify({ ...root, children, truncated: visited >= MAX_NODES }) }] };
+          const details = await client.get<FolderNode>(`/folders/${rootFolderId}`);
+          const root: FolderNode = { id: rootFolderId };
+          await walk([root]);
+          tree = { ...details, children: root.children ?? [] };
+        } else {
+          const roots = take((await client.get<FolderNode[]>("/folders/roots")) || []);
+          await walk(roots);
+          tree = { roots };
         }
-
-        const roots = (await client.get<FolderNode[]>("/folders/roots")) || [];
-        const rootSlice = roots.slice(0, MAX_NODES);
-        visited += rootSlice.length;
-        const tree = await mapConcurrent(rootSlice, async (r) => {
-          const children = visited < MAX_NODES ? await walk(r.id, 0) : [];
-          return { id: r.id, name: r.name, kind: r.kind, ...(children.length > 0 ? { children } : {}) };
-        });
-        return { content: [{ type: "text" as const, text: JSON.stringify({ roots: tree, truncated: visited >= MAX_NODES }) }] };
+        const flags = { truncated: truncated || stopped, depthLimited, ...(rateLimited ? { rateLimited } : {}) };
+        return { content: [{ type: "text" as const, text: JSON.stringify({ ...tree, ...flags }) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
@@ -212,19 +255,17 @@ export function registerFolderTools(
     "elnora_folders_create",
     {
       title: "elnora_folders_create",
-      description: "Create a Knowledge Base folder.",
+      description: "Create a Knowledge Base folder inside another folder.",
       inputSchema: {
-        name: z.string().min(1).max(255).describe("Folder name"),
-        parentId: z.string().uuid().optional().describe("Parent folder UUID for nesting"),
+        name: z.string().min(1).max(100).describe("Folder name"),
+        parentId: z.string().uuid().describe("Parent folder UUID, from elnora_folders_roots or elnora_folders_children"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
     withGuard("elnora_folders_create", getContext, async ({ name, parentId }) => {
       try {
-        const body: Record<string, unknown> = { name };
-        if (parentId) body.parentFolderId = parentId;
-        const result = await getClient().post("/folders", body);
+        const result = await getClient().post("/folders", { name, parentFolderId: parentId });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
@@ -239,7 +280,7 @@ export function registerFolderTools(
       description: "Rename a folder.",
       inputSchema: {
         folderId: z.string().uuid().describe("Folder UUID"),
-        name: z.string().min(1).max(255).describe("New name"),
+        name: z.string().min(1).max(100).describe("New name"),
         legacy: z.boolean().default(false).describe("Rename a legacy folder (PUT) instead of KB folder (PATCH)"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
@@ -478,7 +519,7 @@ export function registerFolderTools(
         folderId: z.string().uuid().describe("Folder UUID"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_folders_breakInheritance", getContext, async ({ folderId }) => {
       try {
@@ -523,7 +564,7 @@ export function registerFolderTools(
         narrowTo: z.enum(["private", "people"]).optional().describe("Target narrowing mode"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_folders_narrowCascade", getContext, async ({ folderId, fileIds, narrowTo }) => {
       try {

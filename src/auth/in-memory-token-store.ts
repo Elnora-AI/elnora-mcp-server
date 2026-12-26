@@ -1,4 +1,4 @@
-import { AuthorizationSession, CachedApiKeyValidationResult, ApiKeyValidationResult, TokenRecord } from "../types.js";
+import { AuthorizationSession, CachedApiKeyValidationResult, ApiKeyValidationResult, TokenRecord, TokenValidation } from "../types.js";
 import { TokenStore } from "./token-store.js";
 
 /**
@@ -9,7 +9,7 @@ export class InMemoryTokenStore implements TokenStore {
   private sessions = new Map<string, AuthorizationSession>();
   private tokenRecords = new Map<string, TokenRecord>();
   private refreshIndex = new Map<string, string>();
-  private validationCache = new Map<string, number>();
+  private validationCache = new Map<string, TokenValidation>();
   private apiKeyValidations = new Map<string, CachedApiKeyValidationResult | null>();
 
   // --- Sessions ---
@@ -90,12 +90,12 @@ export class InMemoryTokenStore implements TokenStore {
   }
 
   // --- Validation cache ---
-  async getValidationCache(accessToken: string): Promise<number | undefined> {
+  async getValidationCache(accessToken: string): Promise<TokenValidation | undefined> {
     return this.validationCache.get(accessToken);
   }
 
-  async setValidationCache(accessToken: string, epochSeconds: number, ttlSeconds: number): Promise<void> {
-    this.validationCache.set(accessToken, epochSeconds);
+  async setValidationCache(accessToken: string, validation: TokenValidation, ttlSeconds: number): Promise<void> {
+    this.validationCache.set(accessToken, validation);
     setTimeout(() => this.validationCache.delete(accessToken), ttlSeconds * 1000).unref();
   }
 

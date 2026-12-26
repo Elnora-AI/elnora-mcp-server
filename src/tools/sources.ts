@@ -8,7 +8,7 @@ import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
 /**
  * Consolidated Knowledge Sources tool (SharePoint / OneDrive / Google Drive KB sync) —
- * covers all 8 KnowledgeSourcesController endpoints in 1 compact tool.
+ * covers all 8 knowledge source endpoints in 1 compact tool.
  */
 export function registerSourceTools(
   server: McpServer,
@@ -34,7 +34,7 @@ export function registerSourceTools(
         offset: z.number().int().min(0).default(0).describe("Offset (items)"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     withGuard("elnora_sources", getContext, async (p) => {
       try {

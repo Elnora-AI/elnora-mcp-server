@@ -21,23 +21,19 @@ export function registerProtocolTools(
     {
       title: "elnora_protocols_generate",
       description:
-        "Generate a bioprotocol — creates a task and sends the description in one call. Returns the task and the queued user message, NOT the AI response; the agent processes asynchronously. To get the generated protocol, poll elnora_tasks_messages with the returned task id every 5-10s until the last message has role 'assistant' with metadata.status 'completed'. Timeout after 5 min.",
+        "Generate a bioprotocol — creates a task and sends the description in one call. Starts a paid agent run (uses credits). Returns the task and the queued user message, NOT the AI response; the agent processes asynchronously. To get the generated protocol, poll elnora_tasks_messages with the returned task id every 5-10s until the last message has role 'assistant' with metadata.status 'completed'. Timeout after 5 min.",
       inputSchema: {
         description: z.string().min(10).max(5000).describe("Protocol description"),
-        title: z.string().max(200).optional().describe("Task title (defaults to first 100 chars of description)"),
-        project: z.string().uuid().optional().describe("Project UUID to associate with"),
-
+        title: z.string().max(100).optional().describe("Task title (defaults to first 100 chars of description)"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     },
-    withGuard("elnora_protocols_generate", getContext, async ({ description, title, project }) => {
+    withGuard("elnora_protocols_generate", getContext, async ({ description, title }) => {
       try {
         const client = getClient();
         const ctx = getContext();
-        const body: Record<string, unknown> = { title: title || description.slice(0, 100) };
-        if (project) body.projectId = project;
-        const task = await client.post<{ id: string }>("/tasks", body);
+        const task = await client.post<{ id: string }>("/tasks", { title: title || description.slice(0, 100) });
         if (!task?.id) {
           return { content: [{ type: "text" as const, text: "Error: Task creation returned no ID." }], isError: true };
         }
@@ -52,7 +48,7 @@ export function registerProtocolTools(
           });
           return {
             content: [{ type: "text" as const, text: JSON.stringify({
-              error: `Task created but message failed: ${msgError instanceof Error ? msgError.message : String(msgError)}. Retry with elnora_tasks_send.`,
+              error: `Task created but message failed. Retry with elnora_tasks_send. ${handleApiError(msgError)}`,
               taskId: task.id,
             }) }],
             isError: true,

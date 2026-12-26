@@ -10,9 +10,9 @@ const connIdSchema = z.string().min(1).max(128).regex(/^[A-Za-z0-9._:-]+$/);
 
 /**
  * Consolidated Connections, Provider Catalog & Slack Status tool — covers all 11 machine-callable
- * endpoints across McpConnectionsController, ProvidersController, and SlackIntegrationController.
+ * connection, provider and Slack endpoints in 1 compact tool.
  * Org-wide connection mutations, registry policy edits, third-party A2A agents, OAuth browser
- * starts, and Slack unlinking remain strictly InteractiveUserOnly on the platform backend.
+ * starts, and Slack unlinking are browser-only.
  */
 export function registerConnectionTools(
   server: McpServer,
@@ -44,17 +44,17 @@ export function registerConnectionTools(
         includeArchived: z.boolean().default(false).describe("Include archived connections (list)"),
         q: z.string().max(120).optional().describe("Optional case-insensitive filter on provider id/name/description (registry)"),
         category: z.string().max(80).optional().describe("Optional category filter (registry)"),
-        name: z.string().max(120).optional().describe("Connection display name (create/update)"),
-        url: z.string().max(2000).optional().describe("HTTPS MCP endpoint URL (create/update)"),
-        transport: z.string().max(40).optional().describe("Transport (default streamable_http)"),
+        name: z.string().max(64).optional().describe("Connection display name (create/update)"),
+        url: z.string().max(2000).optional().describe("HTTPS MCP endpoint URL (create)"),
+        transport: z.enum(["streamable_http", "http", "sse"]).optional().describe("Transport (default streamable_http)"),
         headers: z.record(z.string(), z.string()).optional().describe("Non-secret custom headers (create/update)"),
         allowedTools: z.array(z.string().max(120)).max(200).optional().describe("Optional allowlist of MCP tool names"),
-        secretId: z.string().max(128).optional().describe("Saved secret ID reference (never a raw secret value)"),
+        secretId: z.string().max(64).optional().describe("Saved secret ID (update, sent alone; empty text stops using one). Never a raw secret value"),
         enabled: z.boolean().optional().describe("Enable/disable flag (create/setEnabled)"),
         connect: z.boolean().optional().describe("Probe immediately on create"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     withGuard("elnora_connections", getContext, async (p) => {
       try {
@@ -119,6 +119,9 @@ export function registerConnectionTools(
             result = await client.get("/integrations/slack");
             break;
           case "create":
+            if (p.secretId !== undefined) {
+              return { content: [{ type: "text" as const, text: "Error: secretId can only be set with action 'update', after the connection exists." }], isError: true };
+            }
             result = await client.post(
               "/mcp/connections",
               {
@@ -134,13 +137,20 @@ export function registerConnectionTools(
             );
             break;
           case "update": {
+            if (p.url !== undefined) {
+              return { content: [{ type: "text" as const, text: "Error: The address of a connection cannot be changed. Create a new connection for the new address." }], isError: true };
+            }
             const body: Record<string, unknown> = {};
             if (p.name !== undefined) body.name = p.name;
-            if (p.url !== undefined) body.url = p.url;
             if (p.transport !== undefined) body.transport = p.transport;
             if (p.headers !== undefined) body.headers = p.headers;
             if (p.allowedTools !== undefined) body.allowedTools = p.allowedTools;
-            if (p.secretId !== undefined) body.secretId = p.secretId;
+            if (p.secretId !== undefined) {
+              if (Object.keys(body).length > 0) {
+                return { content: [{ type: "text" as const, text: "Error: Send secretId alone, without other changes." }], isError: true };
+              }
+              body.secretId = p.secretId;
+            }
             result = await client.patch(`/mcp/connections/${needId()}`, body, { params: { scope: p.scope === "all" ? "user" : p.scope } });
             break;
           }

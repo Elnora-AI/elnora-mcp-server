@@ -251,6 +251,22 @@ describe("hosted-client consent flow", () => {
     });
   });
 
+  it.each([
+    ["hosted", HOSTED_REDIRECT],
+    ["loopback", "http://localhost:4000/cb"],
+  ])("logs authorize_redirect once per authorization request (%s)", async (_kind, redirectUri) => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { res } = makeConsentRes();
+      await provider.authorize({ client_id: "client-1", redirect_uris: [redirectUri] }, { codeChallenge: "c", redirectUri, scopes: ["tasks:read"] } as never, res);
+      const events = errorLog.mock.calls.map(([line]) => JSON.parse(String(line))).filter((e) => e.event === "authorize_redirect");
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ type: "auth_event", clientId: "client-1" });
+    } finally {
+      errorLog.mockRestore();
+    }
+  });
+
   describe("loopback clients use the same consent gate", () => {
     it("renders the consent screen with an unconsented session (no silent redirect)", async () => {
       const client = { client_id: "cli", redirect_uris: ["http://localhost:4000/cb"] };

@@ -1,7 +1,7 @@
 import { normalizeScopes } from "../constants.js";
 
 /**
- * Per-tool scope enforcement aligned 1:1 with platform ApiKeyScopePolicy & OAuthAccessScopePolicy.
+ * Per-tool scope enforcement aligned 1:1 with the platform's scope policy.
  * CoSAI MCP-T2: Least privilege — every tool declares exact canonical platform scopes.
  *
  * Empty array (`[]`) = available to any authenticated non-pairing credential (or public health/invite info).
@@ -21,13 +21,12 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   elnora_tasks_update: ["tasks:write"],
   elnora_tasks_archive: ["tasks:write"],
   elnora_tasks_unarchive: ["tasks:write"],
-  elnora_tasks_attachments: ["tasks:read"],
+  elnora_tasks_attachments: ["tasks:read", "files:read"],
   elnora_tasks_attachmentContent: ["tasks:read", "files:read"],
   elnora_tasks_deleteAttachment: ["tasks:write", "files:write"],
-  elnora_tasks_withdrawQueued: ["tasks:write", "messages:write"],
   elnora_tasks_modelCalls: ["tasks:read"],
   elnora_tasks_usage: ["tasks:read"],
-  elnora_tasks_workRecord: ["tasks:read"],
+  elnora_tasks_workRecord: ["tasks:read", "files:read"],
   elnora_tasks_cancel: ["tasks:write"],
   elnora_tasks_agents: ["tasks:read", "messages:read"],
   elnora_tasks_stopAgents: ["tasks:write"],
@@ -122,7 +121,7 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   elnora_library_renameFolder: ["files:write"],
   elnora_library_deleteFolder: ["files:write"],
 
-  // Orgs (SystemAdmin-only routes and membership/invitation mutations require an interactive browser session; bound to active org)
+  // Orgs (bound to the active org; membership and invitation changes are browser-only, staff-only routes are left out)
   elnora_orgs_list: [], // Any non-pairing credential; backend filters to caller's active org
   elnora_orgs_get: ["orgs:read"],
   elnora_orgs_update: ["orgs:write"],
@@ -137,7 +136,7 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   elnora_orgs_sso: ["orgs:read"],
   elnora_orgs_export: ["orgs:export"],
 
-  // Account (SystemAdmin & DeleteMyAccount removed)
+  // Account (staff-only routes are left out; account deletion is browser-only)
   elnora_account_get: ["account:read"],
   elnora_account_update: ["account:write"],
   elnora_account_agreements: ["account:read"],
@@ -147,7 +146,7 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   "elnora_api-keys_list": ["api-keys:read"],
   "elnora_api-keys_getPolicy": ["api-keys:read"],
 
-  // Audit (read-only; CSV export stays InteractiveUserOnly)
+  // Audit (read-only; CSV export is browser-only)
   elnora_audit_list: ["audit:read"],
 
   // Feedback
@@ -290,12 +289,6 @@ export const TOOL_ACTION_SCOPES: Record<string, Record<string, string[]>> = {
     reviewReject: ["files:write"],
   },
 };
-
-/**
- * Legacy export kept empty for callers importing SIGN_IN_UNAVAILABLE_TOOLS —
- * OAuth and API keys now share dynamic per-request scope filtering via `isToolVisibleForScopes`.
- */
-export const SIGN_IN_UNAVAILABLE_TOOLS: ReadonlySet<string> = new Set();
 
 function satisfiesAll(required: string[], granted: Set<string>): boolean {
   return required.every((s) => granted.has(s));

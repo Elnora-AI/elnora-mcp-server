@@ -35,7 +35,7 @@ export function resolveApiKeyFromHeaders(
   authorization: string | string[] | undefined,
 ): string | undefined {
   const fromHeader = firstHeaderValue(xApiKey);
-  if (fromHeader !== undefined) return fromHeader;
+  if (fromHeader?.trim()) return fromHeader;
 
   // Plain string parsing (no regex) so a crafted Authorization header can't
   // cause backtracking / ReDoS.

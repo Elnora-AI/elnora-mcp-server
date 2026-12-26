@@ -6,10 +6,19 @@ import { handleApiError } from "../services/error-handler.js";
 import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
+/** "Save routine" is the button in the web app. */
+const WAITS_FOR_OWNER = "It waits until its owner clicks Save routine in Elnora under Settings > Routines.";
+
+/** Add a note when the newest version of a routine is not the one that runs. */
+function withPendingApproval(result: unknown): unknown {
+  if (result === null || typeof result !== "object") return result;
+  const { approvedVersion, latestVersion } = result as { approvedVersion?: number | null; latestVersion?: number };
+  return (latestVersion ?? 0) > (approvedVersion ?? 0) ? { ...result, pendingApproval: WAITS_FOR_OWNER } : result;
+}
+
 /**
  * Consolidated Routines tool — covers all 10 machine-callable routine endpoints in 1 compact tool.
- * Human-in-the-loop approval (`POST /routines/{id}/approve`) and webhook secret (`GET /routines/{id}/webhook`)
- * remain strictly InteractiveUserOnly on the platform backend.
+ * Saving a version so that it runs, and reading a webhook secret, are browser-only.
  */
 export function registerRoutineTools(
   server: McpServer,
@@ -21,7 +30,10 @@ export function registerRoutineTools(
     {
       title: "elnora_routines",
       description:
-        "Manage scheduled and command routines. Actions: list, get, versions, orgList (routines:read); create, update, delete, runNow, orgSetEnabled, takeOver (routines:write).",
+        "Manage scheduled and command routines. Actions: list, get, versions, orgList (routines:read); create, update, delete, runNow, orgSetEnabled, takeOver (routines:write). " +
+        `A new routine or an edit does not apply at once. ${WAITS_FOR_OWNER} ` +
+        "Until then a new routine does not run, and an active one keeps its old version. " +
+        "Pause and resume work at once. runNow uses credits.",
       inputSchema: {
         action: z.enum([
           "list",
@@ -42,15 +54,15 @@ export function registerRoutineTools(
         cronExpression: z.string().max(100).optional().describe("5-field cron expression for time routines (create/update)"),
         timezone: z.string().max(64).optional().describe("IANA timezone identifier (create/update)"),
         status: z.string().max(40).optional().describe("Status (update, e.g. active/paused)"),
-        commandName: z.string().max(64).optional().describe("Slash command name for command routines"),
-        commandHint: z.string().max(100).optional().describe("Short command hint"),
+        commandName: z.string().max(64).optional().describe("Slash command name for command routines (create only)"),
+        commandHint: z.string().max(100).optional().describe("Short command hint (create only)"),
         enabled: z.boolean().optional().describe("Enable/disable org routines (orgSetEnabled)"),
         version: z.number().int().min(1).optional().describe("Specific version number (versions)"),
         page: z.number().int().min(1).default(1).describe("Page number (list/orgList)"),
         pageSize: z.number().int().min(1).max(100).default(25).describe("Page size (list/orgList)"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     withGuard("elnora_routines", getContext, async (p) => {
       try {
@@ -68,7 +80,7 @@ export function registerRoutineTools(
             result = await client.get("/routines/organization", { page: p.page, pageSize: p.pageSize });
             break;
           case "get":
-            result = await client.get(`/routines/${needId()}`);
+            result = withPendingApproval(await client.get(`/routines/${needId()}`));
             break;
           case "versions":
             result = await client.get(`/routines/${needId()}/versions`, p.version !== undefined ? { version: p.version } : undefined);
@@ -83,19 +95,20 @@ export function registerRoutineTools(
             if (p.timezone) body.timezone = p.timezone;
             if (p.commandName) body.commandName = p.commandName;
             if (p.commandHint) body.commandHint = p.commandHint;
-            result = await client.post("/routines", body);
+            result = withPendingApproval(await client.post("/routines", body));
             break;
           }
           case "update": {
+            if (p.commandName !== undefined || p.commandHint !== undefined) {
+              return { content: [{ type: "text" as const, text: "Error: commandName and commandHint can only be set on create. Change them in the Elnora web app." }], isError: true };
+            }
             const body: Record<string, unknown> = {};
             if (p.name !== undefined) body.name = p.name;
             if (p.instructions !== undefined) body.instructions = p.instructions;
             if (p.cronExpression !== undefined) body.cronExpression = p.cronExpression;
             if (p.timezone !== undefined) body.timezone = p.timezone;
             if (p.status !== undefined) body.status = p.status;
-            if (p.commandName !== undefined) body.commandName = p.commandName;
-            if (p.commandHint !== undefined) body.commandHint = p.commandHint;
-            result = await client.patch(`/routines/${needId()}`, body);
+            result = withPendingApproval(await client.patch(`/routines/${needId()}`, body));
             break;
           }
           case "delete":
@@ -109,7 +122,8 @@ export function registerRoutineTools(
             if (p.enabled === undefined) {
               return { content: [{ type: "text" as const, text: "Error: enabled (boolean) is required for action 'orgSetEnabled'." }], isError: true };
             }
-            result = await client.put("/routines/organization", { enabled: p.enabled });
+            await client.put("/routines/organization", { enabled: p.enabled });
+            result = { enabled: p.enabled };
             break;
           case "takeOver":
             result = await client.post(`/routines/${needId()}/take-over`, {});

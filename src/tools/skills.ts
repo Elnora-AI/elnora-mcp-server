@@ -46,7 +46,7 @@ export function registerSkillTools(
         note: z.string().max(200).optional().describe("Change note (update/restore)"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     withGuard("elnora_skills", getContext, async (p) => {
       try {

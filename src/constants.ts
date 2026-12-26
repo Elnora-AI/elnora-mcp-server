@@ -12,10 +12,7 @@ export const AUTH_CODE_TTL_SECONDS = 300; // 5 minutes
 export const CONSENT_SESSION_TTL_SECONDS = 600; // 10 minutes
 export const CLIENT_SECRET_TTL_SECONDS = 90 * 24 * 3600; // 90 days
 
-/**
- * Canonical platform OAuth & API-key scopes (1:1 aligned with ApiKeyScopePolicy.OAuthSupported
- * on elnora-platform).
- */
+/** Scopes the Elnora platform accepts for sign-ins and API keys. */
 export const SUPPORTED_SCOPES = [
   "tasks:read",
   "tasks:write",
@@ -50,10 +47,23 @@ export const SUPPORTED_SCOPES = [
 export type SupportedScope = (typeof SUPPORTED_SCOPES)[number];
 export const ALL_SCOPES: SupportedScope[] = [...SUPPORTED_SCOPES];
 
+/** Scopes a sign-in must ask for by name: they reach organization-level or account-level data and changes. */
+const ASK_BY_NAME_SCOPES: ReadonlySet<string> = new Set([
+  "orgs:export",
+  "orgs:write",
+  "audit:read",
+  "secrets:read",
+  "api-keys:read",
+  "account:write",
+  "connections:write",
+]);
+
+/** Scopes offered to clients during discovery, and granted when a client names none. */
+export const DEFAULT_SIGN_IN_SCOPES: readonly SupportedScope[] = SUPPORTED_SCOPES.filter((s) => !ASK_BY_NAME_SCOPES.has(s));
+
 /**
  * Legacy MCP scope aliases accepted gracefully from older OAuth clients and mapped to their
- * canonical platform scope so existing client configs never break while staying 100% aligned
- * with ApiKeyScopePolicy / OAuthAccessScopePolicy.
+ * canonical platform scope so existing client configs never break.
  */
 export const LEGACY_SCOPE_ALIASES: Readonly<Record<string, SupportedScope[]>> = {
   "folders:read": ["files:read"],
@@ -64,6 +74,9 @@ export const LEGACY_SCOPE_ALIASES: Readonly<Record<string, SupportedScope[]>> = 
   "library:write": ["files:write"],
   "search:read": ["files:read", "tasks:read", "messages:read"],
 };
+
+/** Scope names earlier versions offered that no longer grant anything. Older clients still send them. */
+export const RETIRED_SCOPES: ReadonlySet<string> = new Set(["projects:read", "projects:write", "api-keys:write"]);
 
 export function normalizeScopes(rawScopes: readonly string[]): SupportedScope[] {
   const supported = new Set<string>(SUPPORTED_SCOPES);
@@ -87,7 +100,7 @@ export const SCOPE_DESCRIPTIONS: Record<string, string> = {
   "tasks:read": "View your tasks, provenance, work records, and run status",
   "tasks:write": "Create, update, archive, and cancel your tasks",
   "messages:read": "Read messages and live streams in your tasks",
-  "messages:write": "Send messages and run files in your tasks",
+  "messages:write": "Send messages and run files in your tasks (uses credits)",
   "files:read": "View, search, and download your files, folders, library, and KB review queue",
   "files:write": "Upload, edit, organize, share, and review files and folders",
   "routines:read": "View your scheduled routines and versions",
@@ -115,7 +128,7 @@ export const SCOPE_DESCRIPTIONS: Record<string, string> = {
 };
 
 /**
- * Scopes that grant mutation or bulk export capability (surfaced with a warning on consent screen).
+ * Scopes that allow changes or read sensitive organization data (surfaced with a warning on consent screen).
  */
 export const SENSITIVE_SCOPES: ReadonlySet<string> = new Set(
   SUPPORTED_SCOPES.filter((s) => s.endsWith(":write") || s === "orgs:export" || s === "audit:read" || s === "secrets:read"),

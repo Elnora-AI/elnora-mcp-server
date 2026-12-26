@@ -54,13 +54,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** A valid sign-in access token holding exactly the scopes supplied by the test. */
-async function seedSignInToken(scopes: string[]): Promise<string> {
+/** A valid sign-in access token holding exactly the scopes supplied by the test, by default already validated. */
+async function seedSignInToken(scopes: string[], { validated = true } = {}): Promise<string> {
   const accessToken = crypto.randomBytes(32).toString("base64url");
+  const refreshToken = crypto.randomBytes(32).toString("base64url");
   const now = Math.floor(Date.now() / 1000);
   await store.setTokenRecord(accessToken, {
     accessToken,
-    refreshToken: crypto.randomBytes(32).toString("base64url"),
+    refreshToken,
     platformToken: "platform-token",
     platformRefreshToken: "platform-refresh-token",
     clientId: "sign-in-client",
@@ -68,7 +69,8 @@ async function seedSignInToken(scopes: string[]): Promise<string> {
     expiresAt: now + 3600,
     createdAt: now,
   }, 3600);
-  await store.setValidationCache(accessToken, now, 300);
+  await store.setRefreshIndex(refreshToken, accessToken, 3600);
+  if (validated) await store.setValidationCache(accessToken, { checkedAt: now }, 300);
   return accessToken;
 }
 
@@ -99,6 +101,48 @@ describe("POST /mcp tools/list", () => {
     expect(tools).not.toContain("elnora_files_list");
     expect(tools).not.toContain("elnora_audit_list");
     expect(platformPost).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a string", "tasks:read"],
+    ["a list", ["tasks:read"]],
+  ])("a sign-in whose platform token has fewer scopes lists only the tools that work (%s)", async (_form, scopes) => {
+    const headers = { Authorization: `Bearer ${await seedSignInToken(["tasks:read", "files:read"], { validated: false })}` };
+    platformPost.mockResolvedValueOnce({ data: { valid: true, user_id: 42, scopes } });
+
+    for (const _call of ["validated", "cached"]) {
+      const tools = await listedTools(headers);
+      expect(tools).toContain("elnora_tasks_list");
+      expect(tools).not.toContain("elnora_files_list");
+    }
+    expect(platformPost).toHaveBeenCalledTimes(1);
+  });
+
+  it("a sign-in never gets a scope that only its platform token has", async () => {
+    const headers = { Authorization: `Bearer ${await seedSignInToken(["tasks:read"], { validated: false })}` };
+    platformPost.mockResolvedValueOnce({ data: { valid: true, user_id: 42, scopes: "tasks:read files:read" } });
+
+    expect(await listedTools(headers)).not.toContain("elnora_files_list");
+  });
+
+  it.each([[undefined], [""], [null]])("a platform answer without scopes (%j) leaves a sign-in's own scopes", async (scopes) => {
+    const headers = { Authorization: `Bearer ${await seedSignInToken(["tasks:read", "files:read"], { validated: false })}` };
+    platformPost.mockResolvedValueOnce({ data: { valid: true, user_id: 42, scopes } });
+
+    expect(await listedTools(headers)).toContain("elnora_files_list");
+  });
+
+  it("after an in-place renewal the tool list is narrow again", async () => {
+    const headers = { Authorization: `Bearer ${await seedSignInToken(["tasks:read", "files:read"], { validated: false })}` };
+    platformPost
+      .mockResolvedValueOnce({ data: { valid: false } })
+      .mockResolvedValueOnce({ data: { access_token: "renewed", refresh_token: "renewed-refresh", expires_in: 3600 } })
+      .mockResolvedValueOnce({ data: { valid: true, user_id: 42, scopes: "tasks:read" } });
+
+    await listedTools(headers); // renews
+    const tools = await listedTools(headers);
+    expect(tools).toContain("elnora_tasks_list");
+    expect(tools).not.toContain("elnora_files_list");
   });
 
   it("an API-key session uses the real scopes returned by platform validation", async () => {

@@ -143,11 +143,15 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
   });
 
   describe("validation cache", () => {
-    it("stores and retrieves a validation timestamp", async () => {
-      const now = Math.floor(Date.now() / 1000);
-      await store.setValidationCache("access-vc-1", now, 30);
-      const retrieved = await store.getValidationCache("access-vc-1");
-      expect(retrieved).toBe(now);
+    it("stores and retrieves a validation result", async () => {
+      const entry = { checkedAt: Math.floor(Date.now() / 1000), userId: "42", scopes: ["tasks:read"] };
+      await store.setValidationCache("access-vc-1", entry, 30);
+      expect(await store.getValidationCache("access-vc-1")).toEqual(entry);
+    });
+
+    it.each(["1700000000", "null", "{}", "not json"])("ignores an entry that is not a validation result (%s)", async (raw) => {
+      await cleanupRedis.set("elnora:mcp:vcache:access-vc-old", raw, "EX", 30);
+      expect(await store.getValidationCache("access-vc-old")).toBeUndefined();
     });
 
     it("returns undefined for missing cache entry", async () => {
@@ -156,8 +160,7 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
     });
 
     it("deletes a validation cache entry", async () => {
-      const now = Math.floor(Date.now() / 1000);
-      await store.setValidationCache("access-vc-2", now, 30);
+      await store.setValidationCache("access-vc-2", { checkedAt: Math.floor(Date.now() / 1000) }, 30);
       await store.deleteValidationCache("access-vc-2");
       const result = await store.getValidationCache("access-vc-2");
       expect(result).toBeUndefined();
@@ -166,9 +169,9 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
 
   describe("API-key validation cache", () => {
     it("round-trips an API-key validation result", async () => {
-      await store.setApiKeyValidation("key-hash-1", { userId: "42", organizationId: "org-1", scopes: ["tasks:read"] }, 60);
+      await store.setApiKeyValidation("key-hash-1", { userId: "42", scopes: ["tasks:read"] }, 60);
       const result = await store.getApiKeyValidation("key-hash-1");
-      expect(result).toEqual({ userId: "42", organizationId: "org-1", scopes: ["tasks:read"] });
+      expect(result).toEqual({ userId: "42", scopes: ["tasks:read"] });
     });
 
     it("returns undefined for missing entries", async () => {

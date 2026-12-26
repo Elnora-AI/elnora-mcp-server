@@ -1,10 +1,13 @@
-import axios, { AxiosInstance, AxiosError, InternalAxiosRequestConfig } from "axios";
-import type { Readable } from "node:stream";
+import axios, { AxiosInstance, AxiosError, AxiosRequestConfig, AxiosResponse, InternalAxiosRequestConfig } from "axios";
+import { Readable } from "node:stream";
 import { ElnoraConfig } from "../types.js";
 import { REQUEST_TIMEOUT_MS, LONG_REQUEST_TIMEOUT_MS } from "../constants.js";
 
 /** Default maximum bytes buffered into memory by MCP download helpers (OOM DoS guard). */
 const DEFAULT_MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024;
+
+/** Maximum bytes read from the body of a refused download. */
+const MAX_ERROR_BODY_BYTES = 16 * 1024;
 
 export interface BoundedBytesResult {
   data: Buffer;
@@ -54,6 +57,22 @@ async function readStreamBounded(
   });
 }
 
+/** A refused stream request has an unread stream as its body. Read it, so the reason is not lost. */
+async function readErrorBody(error: unknown): Promise<void> {
+  const response = axios.isAxiosError(error) ? error.response : undefined;
+  if (!(response?.data instanceof Readable)) return;
+  let text = "";
+  try {
+    text = (await readStreamBounded(response.data, {}, MAX_ERROR_BODY_BYTES)).data.toString("utf8");
+    response.data = JSON.parse(text);
+  } catch {
+    response.data = text;
+  }
+}
+
+/** axios gives "" for a 204. Callers write `result ?? fallback`, which needs null. */
+const bodyOf = <T>(response: AxiosResponse<T>): T => (response.status === 204 ? (null as T) : response.data);
+
 /** Minimum milliseconds between requests (prevents accidental DoS). */
 const THROTTLE_MS = 100;
 
@@ -75,6 +94,7 @@ export class ElnoraApiClient {
   private originUrl: string;
   private orgId?: string;
   private lastRequestTime = 0;
+  private failOnRateLimit = false;
 
   constructor(config: Pick<ElnoraConfig, "apiUrl">, auth: string | { apiKey: string }) {
     // Validate base URL hostname (SSRF prevention — CoSAI MCP-T7)
@@ -151,9 +171,14 @@ export class ElnoraApiClient {
 
   // --- Retry with exponential backoff ---
 
+  /** Do not wait and retry after a 429. For tools that send many requests in one call. */
+  stopOnRateLimit(): void {
+    this.failOnRateLimit = true;
+  }
+
   /**
    * Execute a request function with automatic retry on 429 rate limit.
-   * Respects Retry-After header when present.
+   * Respects Retry-After header when present. After `stopOnRateLimit` the 429 is thrown at once.
    */
   private async withRetry<T>(fn: () => Promise<T>): Promise<T> {
     let lastError: unknown;
@@ -166,7 +191,7 @@ export class ElnoraApiClient {
         if (!axios.isAxiosError(error) || error.response?.status !== 429) {
           throw error; // Not a rate limit — don't retry
         }
-        if (attempt === MAX_RETRIES) break;
+        if (this.failOnRateLimit || attempt === MAX_RETRIES) break;
 
         // Calculate delay: use Retry-After header or exponential backoff
         const retryAfter = error.response?.headers?.["retry-after"];
@@ -203,7 +228,7 @@ export class ElnoraApiClient {
     }
     return this.withRetry(async () => {
       const response = await this.client.get<T>(path, { params: cleaned, headers: this.orgHeaders });
-      return response.data;
+      return bodyOf(response);
     });
   }
 
@@ -225,7 +250,7 @@ export class ElnoraApiClient {
         ...(Object.keys(cleaned).length > 0 ? { params: cleaned } : {}),
         headers: this.orgHeaders,
       });
-      return response.data;
+      return bodyOf(response);
     });
   }
 
@@ -246,7 +271,7 @@ export class ElnoraApiClient {
         ...(Object.keys(cleaned).length > 0 ? { params: cleaned } : {}),
         headers: this.orgHeaders,
       });
-      return response.data;
+      return bodyOf(response);
     });
   }
 
@@ -267,7 +292,7 @@ export class ElnoraApiClient {
         ...(Object.keys(cleaned).length > 0 ? { params: cleaned } : {}),
         headers: this.orgHeaders,
       });
-      return response.data;
+      return bodyOf(response);
     });
   }
 
@@ -287,8 +312,17 @@ export class ElnoraApiClient {
         ...(Object.keys(cleaned).length > 0 ? { params: cleaned } : {}),
         headers: this.orgHeaders,
       });
-      return response.data;
+      return bodyOf(response);
     });
+  }
+
+  private async getStream(path: string, config: AxiosRequestConfig): Promise<AxiosResponse<Readable>> {
+    try {
+      return await this.client.get<Readable>(path, config);
+    } catch (error) {
+      await readErrorBody(error);
+      throw error;
+    }
   }
 
   /**
@@ -308,7 +342,7 @@ export class ElnoraApiClient {
       }
     }
     return this.withRetry(async () => {
-      const response = await this.client.get<Readable>(path, {
+      const response = await this.getStream(path, {
         params: cleaned,
         headers: { ...this.orgHeaders, Accept: "*/*" },
         responseType: "stream",
@@ -343,6 +377,33 @@ export class ElnoraApiClient {
   }
 
   /**
+   * Bounded GET of a presigned storage link. Uses plain axios, because `this.client` carries the
+   * platform credential. The link is a secret, so no error message may contain it.
+   */
+  async getPresignedBytes(url: string, maxBytes = DEFAULT_MAX_DOWNLOAD_BYTES): Promise<BoundedBytesResult> {
+    this.validateTrustedStorageUrl(url);
+    try {
+      const response = await axios.get<Readable>(url, {
+        responseType: "stream",
+        timeout: LONG_REQUEST_TIMEOUT_MS,
+        maxRedirects: 0,
+        headers: { Accept: "*/*" },
+      });
+      const contentType = String(response.headers["content-type"] ?? "application/octet-stream");
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(response.headers)) {
+        if (typeof v === "string") headers[k.toLowerCase()] = v;
+      }
+      const { data, exceededLimit, sizeBytes } = await readStreamBounded(response.data, headers, maxBytes);
+      return { data, contentType, headers, exceededLimit, sizeBytes };
+    } catch (error) {
+      const response = axios.isAxiosError(error) ? error.response : undefined;
+      if (response?.data instanceof Readable) response.data.on("error", () => {}).destroy();
+      throw new Error(response ? `Storage download failed with HTTP ${response.status}` : "Storage download failed");
+    }
+  }
+
+  /**
    * Binary-safe bounded GET for endpoints that return a 302 redirect to a presigned storage URL
    * (e.g. GET /organizations/{orgId}/exports/{jobId}/download). Never forwards platform credentials
    * to the storage host, enforces the trusted storage allowlist, and aborts streams > `maxBytes`.
@@ -360,7 +421,7 @@ export class ElnoraApiClient {
       }
     }
     return this.withRetry(async () => {
-      const response = await this.client.get<Readable>(path, {
+      const response = await this.getStream(path, {
         params: cleaned,
         headers: { ...this.orgHeaders, Accept: "*/*" },
         responseType: "stream",
@@ -376,21 +437,7 @@ export class ElnoraApiClient {
         if (!location) {
           throw new Error("Export redirect response was missing a Location header.");
         }
-        const resolved = new URL(location, this.originUrl).toString();
-        this.validateTrustedStorageUrl(resolved);
-        const storageRes = await axios.get<Readable>(resolved, {
-          responseType: "stream",
-          timeout: LONG_REQUEST_TIMEOUT_MS,
-          maxRedirects: 0,
-          headers: { Accept: "*/*" },
-        });
-        const contentType = String(storageRes.headers["content-type"] ?? "application/octet-stream");
-        const headers: Record<string, string> = {};
-        for (const [k, v] of Object.entries(storageRes.headers)) {
-          if (typeof v === "string") headers[k.toLowerCase()] = v;
-        }
-        const { data, exceededLimit, sizeBytes } = await readStreamBounded(storageRes.data, headers, maxBytes);
-        return { data, contentType, headers, exceededLimit, sizeBytes };
+        return this.getPresignedBytes(new URL(location, this.originUrl).toString(), maxBytes);
       }
 
       const contentType = String(response.headers["content-type"] ?? "application/octet-stream");
@@ -455,10 +502,6 @@ export class ElnoraApiClient {
       body.referencedFileIds = fileIds;
     }
     return this.post(`/tasks/${taskId}/messages`, body, { timeout: LONG_REQUEST_TIMEOUT_MS });
-  }
-
-  async getFileContent(fileId: string): Promise<{ content: string; name: string; fileType: string }> {
-    return this.get(`/files/${fileId}/content`);
   }
 
   async uploadFile(name: string, content: string, fileType?: string): Promise<unknown> {

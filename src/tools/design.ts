@@ -7,7 +7,7 @@ import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
 /**
- * Consolidated Organization Design Profile & Brand Logo tool (5 DesignProfileController endpoints).
+ * Consolidated Organization Design Profile & Brand Logo tool (5 endpoints).
  */
 export function registerDesignTools(
   server: McpServer,
@@ -24,10 +24,10 @@ export function registerDesignTools(
         action: z.enum(["get", "update", "reset", "uploadLogo", "deleteLogo"]).describe("Operation to perform"),
         content: z.string().max(50_000).optional().describe("Markdown design profile content (update)"),
         mime: z.enum(["image/png", "image/jpeg", "image/webp"]).optional().describe("Logo MIME type (uploadLogo)"),
-        data: z.string().max(1_400_000).optional().describe("Base64-encoded logo image, under 1 MB (uploadLogo)"),
+        data: z.string().max(1_000_000).optional().describe("Base64 logo image, up to about 700 KB (uploadLogo)"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_design", getContext, async (p) => {
       try {

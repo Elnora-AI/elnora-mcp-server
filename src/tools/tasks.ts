@@ -4,11 +4,73 @@ import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError } from "../services/error-handler.js";
 import { withGuard } from "./with-guard.js";
-import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
+import { inlineFilePayload, MAX_INLINE_DOWNLOAD_BYTES } from "./file-payload.js";
+import { OUTPUT_OPTIONS_SCHEMA, shapeResult } from "../services/response-formatter.js";
+import { CHARACTER_LIMIT } from "../constants.js";
+
+/** Characters kept free for the cursor of a shorter page. */
+const PAGE_ENVELOPE_CHARS = 1_000;
+
+type OutputOptions = { compact?: boolean; fields?: string };
+type Message = Record<string, unknown>;
+type MessagePage = { items?: Message[]; nextCursor?: string | null; hasMore?: boolean };
+type TaskDetail = Record<string, unknown> & { messages?: Message[] };
+
+/** Size of the answer that the caller gets. */
+function answerSize(answer: unknown, output: OutputOptions): number {
+  return JSON.stringify(shapeResult(answer, output)).length;
+}
+
+/** The largest n below `total` that fits, or 1 when none does. */
+function largestFit(total: number, fits: (n: number) => boolean): number {
+  let low = 1;
+  let high = total;
+  while (high - low > 1) {
+    const middle = Math.floor((low + high) / 2);
+    if (fits(middle)) low = middle;
+    else high = middle;
+  }
+  return low;
+}
+
+/** Shorten one message that is too large alone: first its metadata, then its content. */
+function shortenMessage(message: Message, fits: (message: Message) => boolean): Message {
+  let shorter = message;
+  if (message.metadata) {
+    // Callers wait for metadata.status to know that a reply is complete.
+    const { status } = message.metadata as { status?: unknown };
+    shorter = { ...message, metadata: { status }, truncatedFields: ["metadata"] };
+    if (fits(shorter)) return shorter;
+  }
+  const content = typeof message.content === "string" ? message.content : "";
+  const cut = (n: number): Message => ({
+    ...shorter,
+    content: `${content.slice(0, n)}\n[message cut, ${content.length - n} more characters]`,
+  });
+  const cutMessage = cut(largestFit(content.length, (n) => fits(cut(n))));
+  return fits(cutMessage) ? cutMessage : message;
+}
+
+/** Keep the newest messages of a task that is over the size limit. They are at the end of the list. */
+function keepNewestMessages(task: TaskDetail, output: OutputOptions): TaskDetail {
+  const messages = task?.messages;
+  const fits = (answer: TaskDetail) => answerSize(answer, output) <= CHARACTER_LIMIT;
+  if (!Array.isArray(messages) || messages.length === 0 || fits(task)) return task;
+
+  const keep = (n: number): TaskDetail => ({
+    ...task,
+    messages: messages.slice(-n),
+    truncated: true,
+    hint: `${messages.length - n} older messages were left out. Read them with elnora_tasks_messages.`,
+  });
+  const shorter = messages.length > 1 ? keep(largestFit(messages.length, (n) => fits(keep(n)))) : task;
+  if (fits(shorter)) return shorter;
+  return { ...shorter, messages: [shortenMessage(messages[messages.length - 1], (m) => fits({ ...shorter, messages: [m] }))] };
+}
 
 /**
  * Tasks tools — full platform parity (messages, attachments, provenance, work record,
- * queued-message withdrawal, rendered file uploads, and live AI-server runtime controls).
+ * rendered file uploads, and live runtime controls).
  */
 export function registerTaskTools(
   server: McpServer,
@@ -22,7 +84,7 @@ export function registerTaskTools(
       description: "List tasks in your active organization, optionally filtered by status or explicit task IDs.",
       inputSchema: {
         status: z.enum(["active", "archived", "all"]).optional().describe("Lifecycle filter: active (default), archived, or all"),
-        ids: z.array(z.string().uuid()).max(50).optional().describe("Optional list of specific task UUIDs to fetch"),
+        ids: z.array(z.string().uuid()).max(8).optional().describe("Optional list of up to 8 specific task UUIDs to fetch"),
         page: z.number().int().min(1).default(1).describe("Page number"),
         pageSize: z.number().int().min(1).max(100).default(25).describe("Results per page"),
         ...OUTPUT_OPTIONS_SCHEMA,
@@ -45,7 +107,7 @@ export function registerTaskTools(
     "elnora_tasks_get",
     {
       title: "elnora_tasks_get",
-      description: "Get details of a specific task (including running status; omits messages unless caller has messages:read and includeMessages is true).",
+      description: "Get details of a specific task (omits messages unless caller has messages:read and includeMessages is true). isRunning is true while the agent or its helpers work, and false while it waits for a person.",
       inputSchema: {
         taskId: z.string().uuid().describe("Task UUID"),
         includeMessages: z.boolean().default(false).describe("Include embedded messages (requires messages:read; default false to save tokens)"),
@@ -53,10 +115,10 @@ export function registerTaskTools(
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    withGuard("elnora_tasks_get", getContext, async ({ taskId, includeMessages }) => {
+    withGuard("elnora_tasks_get", getContext, async ({ taskId, includeMessages, compact, fields }) => {
       try {
-        const result = await getClient().get(`/tasks/${taskId}`, { includeMessages: String(includeMessages) });
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+        const task = await getClient().get<TaskDetail>(`/tasks/${taskId}`, { includeMessages: String(includeMessages) });
+        return { content: [{ type: "text" as const, text: JSON.stringify(keepNewestMessages(task, { compact, fields })) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
@@ -68,9 +130,9 @@ export function registerTaskTools(
     {
       title: "elnora_tasks_create",
       description:
-        "Create a new task. If `message` is supplied (requires both tasks:write and messages:write), it is queued asynchronously; poll elnora_tasks_get (isRunning) and elnora_tasks_messages until the assistant reply completes.",
+        "Create a new task. If `message` is supplied (requires both tasks:write and messages:write), it starts a paid agent run (uses credits) and is queued asynchronously; poll elnora_tasks_get (isRunning) and elnora_tasks_messages until the assistant reply completes.",
       inputSchema: {
-        title: z.string().max(200).optional().describe("Task title"),
+        title: z.string().max(100).optional().describe("Task title"),
         message: z.string().max(100_000).optional().describe("Optional initial message (requires messages:write)"),
         fileRefs: z.array(z.string().uuid()).max(50).optional().describe("Optional workspace file UUIDs to attach to the initial message"),
         clientTimeZone: z.string().max(64).optional().describe("Optional IANA timezone (e.g. America/Denver)"),
@@ -95,7 +157,7 @@ export function registerTaskTools(
               content: [{
                 type: "text" as const,
                 text: JSON.stringify({
-                  error: `Task created but initial message failed: ${msgError instanceof Error ? msgError.message : String(msgError)}. Retry with elnora_tasks_send.`,
+                  error: `Task created but initial message failed. Retry with elnora_tasks_send. ${handleApiError(msgError)}`,
                   taskId: task.id,
                 }),
               }],
@@ -116,7 +178,7 @@ export function registerTaskTools(
     {
       title: "elnora_tasks_send",
       description:
-        "Send a message to an active task. Agent runs asynchronously; poll elnora_tasks_get and elnora_tasks_messages until completion.",
+        "Send a message to a task. Starts a paid agent run (uses credits). Agent runs asynchronously; poll elnora_tasks_get and elnora_tasks_messages until completion.",
       inputSchema: {
         taskId: z.string().uuid().describe("Task UUID"),
         message: z.string().min(1).max(100_000).describe("Message content (markdown supported)"),
@@ -139,7 +201,8 @@ export function registerTaskTools(
     "elnora_tasks_messages",
     {
       title: "elnora_tasks_messages",
-      description: "List messages for a task (cursor-paginated).",
+      description:
+        "List a task's messages, newest page first, each page oldest to newest. Long pages are shortened; follow nextCursor for older messages.",
       inputSchema: {
         taskId: z.string().uuid().describe("Task UUID"),
         limit: z.number().int().min(1).max(100).default(50).describe("Max messages"),
@@ -148,12 +211,26 @@ export function registerTaskTools(
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    withGuard("elnora_tasks_messages", getContext, async ({ taskId, limit, cursor }) => {
+    withGuard("elnora_tasks_messages", getContext, async ({ taskId, limit, cursor, compact, fields }) => {
       try {
-        const params: Record<string, string | number | undefined> = { limit };
-        if (cursor) params.cursor = cursor;
-        const result = await getClient().get(`/tasks/${taskId}/messages`, params);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+        const client = getClient();
+        const loadPage = (pageLimit: number) =>
+          client.get<MessagePage>(`/tasks/${taskId}/messages`, { limit: pageLimit, ...(cursor ? { cursor } : {}) });
+        const sizeWith = (page: MessagePage, items: Message[]) => answerSize({ ...page, items }, { compact, fields });
+
+        let pageLimit = limit;
+        let page = await loadPage(pageLimit);
+        // Cutting the page here would leave a cursor that skips messages, so ask for a shorter page.
+        while (page?.items && page.items.length > 1 && pageLimit > 1 && sizeWith(page, page.items) > CHARACTER_LIMIT) {
+          const { items } = page;
+          const room = CHARACTER_LIMIT - PAGE_ENVELOPE_CHARS;
+          pageLimit = Math.min(pageLimit - 1, largestFit(items.length, (n) => sizeWith(page, items.slice(-n)) <= room));
+          page = await loadPage(pageLimit);
+        }
+        if (page?.items?.length === 1 && sizeWith(page, page.items) > CHARACTER_LIMIT) {
+          page = { ...page, items: [shortenMessage(page.items[0], (m) => sizeWith(page, [m]) <= CHARACTER_LIMIT)] };
+        }
+        return { content: [{ type: "text" as const, text: JSON.stringify(page) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
@@ -232,32 +309,10 @@ export function registerTaskTools(
   );
 
   server.registerTool(
-    "elnora_tasks_withdrawQueued",
-    {
-      title: "elnora_tasks_withdrawQueued",
-      description: "Withdraw a queued follow-up message before the agent processes it.",
-      inputSchema: {
-        taskId: z.string().uuid().describe("Task UUID"),
-        queuedId: z.string().regex(/^[A-Za-z0-9-]{1,64}$/).describe("Queued message ID"),
-        ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
-    },
-    withGuard("elnora_tasks_withdrawQueued", getContext, async ({ taskId, queuedId }) => {
-      try {
-        await getClient().del(`/tasks/${taskId}/queued-messages/${encodeURIComponent(queuedId)}`);
-        return { content: [{ type: "text" as const, text: JSON.stringify({ withdrawn: true, taskId, queuedId }) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
-      }
-    }),
-  );
-
-  server.registerTool(
     "elnora_tasks_attachments",
     {
       title: "elnora_tasks_attachments",
-      description: "List files attached to or referenced by a task (merges legacy attachments and KB file references).",
+      description: "List files attached to or referenced by a task (merges legacy attachments and KB file references; requires tasks:read and files:read).",
       inputSchema: {
         taskId: z.string().uuid().describe("Task UUID"),
         ...OUTPUT_OPTIONS_SCHEMA,
@@ -278,7 +333,7 @@ export function registerTaskTools(
     "elnora_tasks_attachmentContent",
     {
       title: "elnora_tasks_attachmentContent",
-      description: "Get the content of a file attached to a task (requires tasks:read and files:read).",
+      description: "Get the content of a file attached to a task (up to 5 MB): UTF-8 text, or base64 for other formats (requires tasks:read and files:read).",
       inputSchema: {
         taskId: z.string().uuid().describe("Task UUID"),
         attachmentId: z.string().uuid().describe("Attachment or referenced file UUID"),
@@ -288,8 +343,14 @@ export function registerTaskTools(
     },
     withGuard("elnora_tasks_attachmentContent", getContext, async ({ taskId, attachmentId }) => {
       try {
-        const result = await getClient().get(`/tasks/${taskId}/attachments/${attachmentId}/content`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+        const client = getClient();
+        const link = await client.get<{ downloadUrl?: string }>(`/tasks/${taskId}/attachments/${attachmentId}/content`);
+        if (!link?.downloadUrl) {
+          return { content: [{ type: "text" as const, text: "Error: This attachment has no content to download." }], isError: true };
+        }
+        const download = await client.getPresignedBytes(link.downloadUrl, MAX_INLINE_DOWNLOAD_BYTES);
+        const payload = inlineFilePayload({ taskId, attachmentId }, download, { maxBytes: MAX_INLINE_DOWNLOAD_BYTES });
+        return { content: [{ type: "text" as const, text: JSON.stringify(payload) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
@@ -371,7 +432,7 @@ export function registerTaskTools(
     "elnora_tasks_workRecord",
     {
       title: "elnora_tasks_workRecord",
-      description: "Get the structured execution work record (tool calls, steps, artifacts, subagents) for a task.",
+      description: "Get the structured execution work record (tool calls, steps, artifacts, subagents) for a task (requires tasks:read and files:read).",
       inputSchema: {
         taskId: z.string().uuid().describe("Task UUID"),
         ...OUTPUT_OPTIONS_SCHEMA,
@@ -388,7 +449,7 @@ export function registerTaskTools(
     }),
   );
 
-  // --- Runtime controls (proxied through platform backend to AI server) ---
+  // --- Runtime controls ---
 
   server.registerTool(
     "elnora_tasks_cancel",
@@ -399,7 +460,7 @@ export function registerTaskTools(
         taskId: z.string().uuid().describe("Task UUID"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_tasks_cancel", getContext, async ({ taskId }) => {
       try {
@@ -437,12 +498,13 @@ export function registerTaskTools(
     {
       title: "elnora_tasks_stopAgents",
       description: "Stop running subagent(s) inside a task.",
-      inputSchema: {
+      // Strict: without an id this stops everything, so a misspelled name must not be dropped.
+      inputSchema: z.strictObject({
         taskId: z.string().uuid().describe("Task UUID"),
-        agentId: z.string().max(128).optional().describe("Specific subagent ID (omit to stop all running subagents)"),
+        agentId: z.string().min(1).max(128).optional().describe("Specific subagent ID (omit to stop all running subagents)"),
         ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_tasks_stopAgents", getContext, async ({ taskId, agentId }) => {
       try {
@@ -504,12 +566,13 @@ export function registerTaskTools(
     {
       title: "elnora_tasks_cancelJobs",
       description: "Cancel running background compute/GPU job(s) for a task.",
-      inputSchema: {
+      // Strict for the same reason: without an id this cancels everything.
+      inputSchema: z.strictObject({
         taskId: z.string().uuid().describe("Task UUID"),
-        jobId: z.string().max(128).optional().describe("Specific job ID (omit to cancel all jobs)"),
+        jobId: z.string().min(1).max(128).optional().describe("Specific job ID (omit to cancel all jobs)"),
         ...OUTPUT_OPTIONS_SCHEMA,
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     withGuard("elnora_tasks_cancelJobs", getContext, async ({ taskId, jobId }) => {
       try {
@@ -585,16 +648,13 @@ export function registerTaskTools(
         taskId: z.string().uuid().describe("Task UUID"),
         fileId: z.string().uuid().describe("Rendered file UUID"),
         versionId: z.string().uuid().describe("Version UUID returned by initiate"),
-        extract: z.boolean().optional().describe("Optional override for text extraction queueing"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    withGuard("elnora_tasks_renderedConfirm", getContext, async ({ taskId, fileId, versionId, extract }) => {
+    withGuard("elnora_tasks_renderedConfirm", getContext, async ({ taskId, fileId, versionId }) => {
       try {
-        const body: Record<string, unknown> = { versionId };
-        if (extract !== undefined) body.extract = extract;
-        const result = await getClient().post(`/tasks/${taskId}/files/rendered/${fileId}/confirm`, body);
+        const result = await getClient().post(`/tasks/${taskId}/files/rendered/${fileId}/confirm`, { versionId });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };

@@ -1,6 +1,33 @@
 import { vi } from "vitest";
 import type { ElnoraOAuthProvider } from "../../src/auth/provider.js";
 
+/** Every scope name the previous version offered, as older clients registered them. */
+export const PREVIOUS_SCOPES = [
+  "tasks:read",
+  "tasks:write",
+  "files:read",
+  "files:write",
+  "messages:read",
+  "messages:write",
+  "projects:read",
+  "projects:write",
+  "search:read",
+  "orgs:read",
+  "orgs:write",
+  "folders:read",
+  "folders:write",
+  "review:read",
+  "review:write",
+  "library:read",
+  "library:write",
+  "api-keys:read",
+  "api-keys:write",
+  "audit:read",
+  "account:read",
+  "account:write",
+  "feedback:write",
+];
+
 /** A fake Express response that captures both the consent-render and redirect paths. */
 export function makeProviderRes() {
   const redirectFn = vi.fn();

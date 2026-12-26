@@ -11,10 +11,11 @@ import {
 import { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { InvalidGrantError, InvalidScopeError, InvalidTokenError, ServerError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { TokenStore } from "./token-store.js";
-import { ElnoraConfig, TokenRecord, AuthorizationSession } from "../types.js";
+import { ElnoraConfig, TokenRecord, TokenValidation, AuthorizationSession } from "../types.js";
 import { logAuthEvent } from "../middleware/tool-logging.js";
 import { authzBindingCookieName, newBindingValue, bindingCookieOptions, safeBindingEqual } from "./authz-binding.js";
 import { renderConsentPage, CONSENT_CSP } from "./consent-page.js";
+import { parsePlatformScopes } from "./validate-api-key.js";
 import {
   ACCESS_TOKEN_TTL_SECONDS,
   REFRESH_TOKEN_TTL_SECONDS,
@@ -22,6 +23,8 @@ import {
   CONSENT_SESSION_TTL_SECONDS,
   REQUEST_TIMEOUT_MS,
   SUPPORTED_SCOPES,
+  DEFAULT_SIGN_IN_SCOPES,
+  RETIRED_SCOPES,
   HOSTED_CLIENT_ALLOWED_SCOPES,
   normalizeScopes,
 } from "../constants.js";
@@ -185,51 +188,29 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     }
 
     // Validate requested scopes against supported scopes, accepting documented legacy aliases and
-    // normalizing them to the canonical platform scopes actually granted downstream.
-    // When a client omits `scope`, explicitly default to the 6 core work scopes (intersected with
-    // the client's DCR-registered scope ceiling when present) so the consent screen always shows
+    // normalizing them to the canonical platform scopes actually granted downstream. Retired names are
+    // ignored, so a client that registered with an earlier version can still sign in.
+    // When a client omits `scope`, explicitly use the default sign-in scopes (limited to the
+    // client's registered scopes when they overlap) so the consent screen always shows
     // the exact granted scopes and Platform never receives an empty `scope=` parameter.
-    const CORE_DEFAULT_SCOPES: readonly (typeof SUPPORTED_SCOPES)[number][] = [
-      "tasks:read",
-      "tasks:write",
-      "messages:read",
-      "messages:write",
-      "files:read",
-      "files:write",
-    ];
     const requestedScopes = params.scopes || [];
     const supportedSet = new Set<string>(SUPPORTED_SCOPES);
-    const unsupported = requestedScopes.filter((scope) => !supportedSet.has(scope) && normalizeScopes([scope]).length === 0);
+    const unsupported = requestedScopes.filter(
+      (scope) => !supportedSet.has(scope) && !RETIRED_SCOPES.has(scope) && normalizeScopes([scope]).length === 0,
+    );
     if (unsupported.length > 0) {
-      throw new Error(`Unsupported scopes requested: ${unsupported.join(", ")}`);
+      throw new InvalidScopeError(`Unsupported scopes requested: ${unsupported.join(", ")}`);
     }
     let canonicalRequestedScopes = normalizeScopes(requestedScopes);
-    const registeredScopes = client.scope?.trim()
-      ? new Set(normalizeScopes(client.scope.split(/\s+/).filter(Boolean)))
-      : null;
 
     if (canonicalRequestedScopes.length === 0) {
       if (requestedScopes.length > 0) {
         logAuthEvent("authorize_scope_rejected", client.client_id, { reason: "empty_scope" });
         throw new InvalidScopeError("At least one supported scope must be requested");
       }
-      canonicalRequestedScopes = registeredScopes
-        ? CORE_DEFAULT_SCOPES.filter((s) => registeredScopes.has(s))
-        : [...CORE_DEFAULT_SCOPES];
-      if (canonicalRequestedScopes.length === 0) {
-        logAuthEvent("authorize_scope_rejected", client.client_id, { reason: "no_default_scopes_registered" });
-        throw new InvalidScopeError("Requested scope is not registered for this client");
-      }
-    }
-
-    // A non-empty DCR scope string is the client's registered ceiling (RFC 7591). Reject, rather
-    // than silently downscope, any authorization request outside it so client intent is explicit.
-    if (registeredScopes) {
-      const unregistered = canonicalRequestedScopes.filter((scope) => !registeredScopes.has(scope));
-      if (unregistered.length > 0) {
-        logAuthEvent("authorize_scope_rejected", client.client_id);
-        throw new InvalidScopeError("Requested scope is not registered for this client");
-      }
+      const registeredScopes = new Set(normalizeScopes((client.scope ?? "").split(/\s+/)));
+      const registeredDefaults = DEFAULT_SIGN_IN_SCOPES.filter((s) => registeredScopes.has(s));
+      canonicalRequestedScopes = registeredDefaults.length > 0 ? registeredDefaults : [...DEFAULT_SIGN_IN_SCOPES];
     }
 
     // Generate a random state token for the platform callback (CSRF protection)
@@ -286,6 +267,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     });
     res.cookie(authzBindingCookieName(this.config.publicUrl), browserBinding, bindingCookieOptions(this.config.publicUrl));
     res.setHeader("Content-Security-Policy", CONSENT_CSP);
+    logAuthEvent("authorize_redirect", client.client_id);
     logAuthEvent("consent_screen_shown", client.client_id, { redirectHost: redirectHostForLog(params.redirectUri) });
     res.type("html").send(html);
   }
@@ -485,15 +467,28 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       throw new InvalidGrantError("Invalid refresh token");
     }
 
-    // Validate scope subset constraint (OAuth 2.1: refresh MUST NOT escalate scopes)
+    // Validate scope subset constraint (OAuth 2.1: refresh MUST NOT escalate scopes). A client may keep
+    // sending the names it first asked for: retired ones are ignored, legacy ones count as what they map to.
+    let refreshedScopes = record.scopes;
     if (scopes !== undefined) {
       if (scopes.length === 0) {
         throw new InvalidScopeError("Scopes array must not be empty; omit the field to keep original scopes");
       }
-      if (scopes.some((s) => !record.scopes.includes(s))) {
+      const named = scopes.filter((s) => !RETIRED_SCOPES.has(s));
+      if (named.length === 0) {
+        logAuthEvent("refresh_token_rejected", client.client_id, { reason: "empty_scope" });
+        throw new InvalidScopeError("At least one supported scope must be requested");
+      }
+      const granted = new Set(normalizeScopes(record.scopes));
+      const isGranted = (scope: string) => {
+        const mapped = normalizeScopes([scope]);
+        return record.scopes.includes(scope) || (mapped.length > 0 && mapped.every((s) => granted.has(s)));
+      };
+      if (!named.every(isGranted)) {
         logAuthEvent("refresh_token_rejected", client.client_id, { reason: "scope_escalation" });
         throw new InvalidScopeError("Scope escalation not allowed. Requested scope exceeds the original grant");
       }
+      refreshedScopes = normalizeScopes(named);
     }
 
     // Renew the platform token pair on every refresh (CoSAI MCP-T7). The platform refresh grant is
@@ -550,7 +545,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
 
     const tokens = await this.issueTokens(
       client.client_id,
-      scopes || record.scopes,
+      refreshedScopes,
       renewal.accessToken,
       resource?.toString() || record.resource,
       renewal.refreshToken,
@@ -589,19 +584,15 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
 
     // Check validation cache — skip platform round-trip if recently validated
     const now = Math.floor(Date.now() / 1000);
-    const cachedAt = await this.store.getValidationCache(token);
-    if (cachedAt && (now - cachedAt) < VALIDATION_CACHE_TTL_SECONDS) {
-      return {
-        token,
-        clientId: record.clientId,
-        scopes: record.scopes,
-        expiresAt: record.expiresAt,
-        resource: record.resource ? new URL(record.resource) : undefined,
-      };
+    const cached = await this.store.getValidationCache(token);
+    if (cached && (now - cached.checkedAt) < VALIDATION_CACHE_TTL_SECONDS) {
+      return this.authInfo(token, record, cached);
     }
 
     // Validate platform token is still valid
     let valid: boolean;
+    let userId: unknown;
+    let platformScopes: unknown;
     try {
       const validation = await axios.post(
         this.config.tokenValidationUrl,
@@ -609,6 +600,8 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
         { timeout: REQUEST_TIMEOUT_MS, headers: this.validationHeaders, maxRedirects: 0 }, // never resend credentials to a redirect target
       );
       valid = Boolean(validation.data.valid);
+      userId = validation.data.user_id ?? validation.data.userId;
+      platformScopes = validation.data.scopes;
     } catch (error) {
       // No answer (network error, platform error, or the platform refusing this server's own credentials)
       // says nothing about the user's token — fail closed for security (SOC 2 / pharma revocation
@@ -620,14 +613,29 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       return this.renewInPlace(token, record);
     }
     // Cache successful validation
-    await this.store.setValidationCache(token, Math.floor(Date.now() / 1000), VALIDATION_CACHE_TTL_SECONDS);
+    const validated: TokenValidation = {
+      checkedAt: Math.floor(Date.now() / 1000),
+      ...(userId ? { userId: String(userId) } : {}),
+      ...(platformScopes ? { scopes: parsePlatformScopes(platformScopes) } : {}),
+    };
+    await this.store.setValidationCache(token, validated, VALIDATION_CACHE_TTL_SECONDS);
 
+    return this.authInfo(token, record, validated);
+  }
+
+  /**
+   * The auth context of a request, from its grant and, when there is one, the platform's validation of it.
+   * A platform token can hold fewer scopes than the grant (an older sign-in): then only those count.
+   */
+  private authInfo(token: string, record: TokenRecord, validation?: TokenValidation): AuthInfo {
+    const platformScopes = validation?.scopes && new Set(normalizeScopes(validation.scopes));
     return {
       token,
       clientId: record.clientId,
-      scopes: record.scopes,
+      scopes: normalizeScopes(record.scopes).filter((s) => !platformScopes || platformScopes.has(s)),
       expiresAt: record.expiresAt,
       resource: record.resource ? new URL(record.resource) : undefined,
+      ...(validation?.userId ? { extra: { userId: validation.userId } } : {}),
     };
   }
 
@@ -820,27 +828,15 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
           logAuthEvent("platform_token_refresh_discarded_revoked", record.clientId);
           throw new InvalidTokenError("Access token has been revoked");
         }
-        await this.store.setValidationCache(token, Math.floor(Date.now() / 1000), VALIDATION_CACHE_TTL_SECONDS);
         logAuthEvent("platform_token_refreshed", record.clientId);
-        return {
-          token,
-          clientId: record.clientId,
-          scopes: record.scopes,
-          expiresAt: record.expiresAt,
-          resource: record.resource ? new URL(record.resource) : undefined,
-        };
+        // Not cached: a renewal does not name the user or scopes, so the next request validates the new token.
+        return this.authInfo(token, record);
       }
       // A refresh of this grant may have renewed it meanwhile with the same single-use token
       const current = await this.renewedConcurrently(token, record.platformRefreshToken, renewal.reason);
       if (current) {
         logAuthEvent("platform_token_renewed_concurrently", record.clientId, { path: "in_place" });
-        return {
-          token,
-          clientId: current.clientId,
-          scopes: current.scopes,
-          expiresAt: current.expiresAt,
-          resource: current.resource ? new URL(current.resource) : undefined,
-        };
+        return this.authInfo(token, current);
       }
     }
     await this.deleteGrant(token, record.refreshToken);
@@ -954,6 +950,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       token_type: "Bearer",
       expires_in: accessTtlSeconds,
       refresh_token: refreshToken,
+      scope: normalizeScopes(scopes).join(" "),
     };
   }
 }

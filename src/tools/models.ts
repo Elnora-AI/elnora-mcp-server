@@ -7,8 +7,8 @@ import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
 /**
- * Consolidated Models tool — covers all 10 machine-callable ModelSettingsController endpoints.
- * Org model policy, funding mode, and approval resolutions stay strictly InteractiveUserOnly.
+ * Consolidated Models tool — covers all 10 machine-callable model settings endpoints.
+ * Org model policy, funding mode, and approval resolutions are browser-only.
  */
 export function registerModelTools(
   server: McpServer,
@@ -20,7 +20,7 @@ export function registerModelTools(
     {
       title: "elnora_models",
       description:
-        "Inspect model catalogue, active org policy, ZDR preview, own-key gaps, notices, changes, requests, and budget requests (models:read) or request a task budget increase (usage:write).",
+        "Inspect model catalogue, active org policy, ZDR preview, own-key gaps, notices, changes, requests, and budget requests (models:read) or request a task budget increase (usage:write). createBudgetRequest e-mails the approvers.",
       inputSchema: {
         action: z.enum([
           "catalogue",

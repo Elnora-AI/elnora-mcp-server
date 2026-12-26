@@ -114,6 +114,75 @@ describe("logToolInvocation", () => {
 
     spy.mockRestore();
   });
+
+  it("does not log titles, names or file names", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const texts = {
+      title: "Target-X inhibitor",
+      name: "Target-X",
+      fileName: "target-x.csv",
+      slug: "target-x",
+      cursor: "dGFyZ2V0LXg=",
+      display_name: "Alice",
+      reason: "target-x",
+    };
+
+    logToolInvocation("test_tool", texts, "test-client", { success: true, durationMs: 1 });
+
+    const line = spy.mock.calls[0][0] as string;
+    expect(JSON.parse(line).params).toEqual(
+      Object.fromEntries(Object.entries(texts).map(([key, value]) => [key, `[${value.length} chars]`])),
+    );
+    expect(line).not.toMatch(/target-x|alice/i);
+    spy.mockRestore();
+  });
+
+  it("keeps ids, fixed choices, numbers and booleans in clear", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const params = {
+      task_id: "abc-123",
+      org_id: "org-123",
+      id: "routine-1",
+      folder: "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+      action: "filesArchive",
+      scope: "tasks",
+      role: "Admin",
+      status: "active",
+      encoding: "base64",
+      language: "python",
+      visibility: "organization",
+      type: "Bug",
+      range: "this_month",
+      granularity: "day",
+      metric: "credits",
+      triggerKind: "schedule",
+      narrowTo: "private",
+      limit: 25,
+      compact: true,
+    };
+
+    logToolInvocation("test_tool", params, "test-client", { success: true, durationMs: 1 });
+
+    expect(JSON.parse(spy.mock.calls[0][0] as string).params).toEqual(params);
+    spy.mockRestore();
+  });
+
+  it("does not log free text in an id or a fixed choice", () => {
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const long = "a".repeat(65);
+
+    logToolInvocation("test_tool", { taskId: "the Target-X task", status: "line\nbreak", fileId: long }, "test-client", {
+      success: false,
+      durationMs: 1,
+    });
+
+    expect(JSON.parse(spy.mock.calls[0][0] as string).params).toEqual({
+      taskId: "[17 chars]",
+      status: "[10 chars]",
+      fileId: "[65 chars]",
+    });
+    spy.mockRestore();
+  });
 });
 
 describe("logAuthEvent", () => {

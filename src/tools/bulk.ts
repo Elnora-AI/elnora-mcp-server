@@ -3,8 +3,9 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
-import { handleApiError } from "../services/error-handler.js";
+import { handleApiError, isRateLimited } from "../services/error-handler.js";
 import { withGuard } from "./with-guard.js";
+import { INLINE_UPLOAD_LIMIT_ERROR, MAX_INLINE_UPLOAD_BYTES } from "./files.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 import { isHazardFilename, guessMimeType, extractExtension } from "../lib/formats.generated.js";
 
@@ -43,7 +44,7 @@ export function registerBulkTools(
     {
       title: "elnora_bulk",
       description:
-        "Execute up to 50 bulk actions in one round-trip with bounded concurrency and partial-failure reporting. Actions: filesMove, filesArchive, filesRestore, filesCopy, filesShare, filesUnshare, filesUploadContent, reviewApprove, reviewReject (files:write); tasksArchive, tasksUnarchive (tasks:write).",
+        "Execute up to 50 bulk actions in one round-trip with bounded concurrency and partial-failure reporting. Actions: filesMove, filesArchive, filesRestore, filesCopy, filesShare, filesUnshare, filesUploadContent, reviewApprove, reviewReject (files:write); tasksArchive, tasksUnarchive (tasks:write). filesUploadContent takes up to about 700 KB per call; for more use elnora_files_upload, PUT the bytes to its uploadUrl, then elnora_files_confirmUpload.",
       inputSchema: {
         action: z.enum([
           "filesMove",
@@ -71,21 +72,39 @@ export function registerBulkTools(
           contentType: z.string().max(100).optional(),
           folderId: z.string().uuid().optional(),
           taskId: z.string().uuid().optional(),
-        })).min(1).max(20).optional().describe("Files to upload end-to-end (filesUploadContent, max 20)"),
+        })).min(1).max(20).optional().describe("Files to upload end-to-end (filesUploadContent, max 20, up to about 700 KB together)"),
         concurrency: z.number().int().min(1).max(MAX_CONCURRENCY).default(5).describe("Max parallel requests (1-10, default 5)"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     withGuard("elnora_bulk", getContext, async (p) => {
       const client = getClient();
       const conc = Math.min(p.concurrency, MAX_CONCURRENCY);
 
-      type ItemOutcome = { id: string; ok: boolean; data?: unknown; error?: string };
+      type ItemOutcome = {
+        id: string;
+        ok: boolean;
+        data?: unknown;
+        error?: string;
+        notAttempted?: true;
+        fileId?: string;
+        versionId?: string;
+      };
+
+      // Waiting out a 429 for every item would only add to the load. The items that did not start go back to the caller.
+      client.stopOnRateLimit();
+      let rateLimited = false;
+      const fail = (id: string, err: unknown): ItemOutcome => {
+        if (isRateLimited(err)) rateLimited = true;
+        return { id, ok: false, error: handleApiError(err) };
+      };
+      const notAttempted = (id: string): ItemOutcome =>
+        ({ id, ok: false, notAttempted: true, error: "Not attempted: rate limit reached." });
 
       const summarize = (outcomes: ItemOutcome[]) => {
         const succeeded = outcomes.filter((o) => o.ok);
-        const failed = outcomes.filter((o) => !o.ok);
+        const failed = outcomes.filter((o) => !o.ok && !o.notAttempted);
         return {
           content: [{
             type: "text" as const,
@@ -94,6 +113,7 @@ export function registerBulkTools(
               total: outcomes.length,
               succeededCount: succeeded.length,
               failedCount: failed.length,
+              notAttemptedCount: outcomes.length - succeeded.length - failed.length,
               results: outcomes,
             }),
           }],
@@ -106,11 +126,12 @@ export function registerBulkTools(
           return { content: [{ type: "text" as const, text: "Error: unsharePairs is required for filesUnshare." }], isError: true };
         }
         const outcomes = await mapConcurrent(p.unsharePairs, conc, async ({ fileId, aceId }): Promise<ItemOutcome> => {
+          if (rateLimited) return notAttempted(`${fileId}:${aceId}`);
           try {
             await client.del(`/files/${fileId}/share/${aceId}`);
             return { id: `${fileId}:${aceId}`, ok: true };
           } catch (err) {
-            return { id: `${fileId}:${aceId}`, ok: false, error: handleApiError(err) };
+            return fail(`${fileId}:${aceId}`, err);
           }
         });
         return summarize(outcomes);
@@ -120,13 +141,20 @@ export function registerBulkTools(
         if (!p.uploads?.length) {
           return { content: [{ type: "text" as const, text: "Error: uploads array is required for filesUploadContent." }], isError: true };
         }
-        const outcomes = await mapConcurrent(p.uploads, Math.min(conc, 5), async (u): Promise<ItemOutcome> => {
+        const uploads = p.uploads.map((u) => ({
+          ...u,
+          bytes: u.encoding === "base64" ? Buffer.from(u.content, "base64") : Buffer.from(u.content, "utf8"),
+        }));
+        if (uploads.reduce((total, u) => total + u.bytes.byteLength, 0) > MAX_INLINE_UPLOAD_BYTES) {
+          return { content: [{ type: "text" as const, text: INLINE_UPLOAD_LIMIT_ERROR }], isError: true };
+        }
+        const outcomes = await mapConcurrent(uploads, Math.min(conc, 5), async ({ bytes, ...u }): Promise<ItemOutcome> => {
+          if (rateLimited) return notAttempted(u.fileName);
           if (isHazardFilename(u.fileName)) {
             return { id: u.fileName, ok: false, error: `Blocked hazard extension '${extractExtension(u.fileName)}'` };
           }
-          const bytes = u.encoding === "base64" ? Buffer.from(u.content, "base64") : Buffer.from(u.content, "utf8");
-          if (bytes.byteLength === 0 || bytes.byteLength > 5 * 1024 * 1024) {
-            return { id: u.fileName, ok: false, error: "File must be between 1 B and 5 MB for bulk inline upload" };
+          if (bytes.byteLength === 0) {
+            return { id: u.fileName, ok: false, error: "Uploaded file content cannot be empty" };
           }
           const mime = u.contentType ?? guessMimeType(u.fileName);
           const targetFolder = u.folderId ?? p.destinationFolderId;
@@ -141,7 +169,12 @@ export function registerBulkTools(
             const endpoint = targetFolder ? `/folders/${targetFolder}/files/upload` : "/files/upload";
             const init = await client.post<{ fileId: string; versionId: string; uploadUrl: string }>(endpoint, initBody);
             await client.putPresignedBytes(init.uploadUrl, bytes, mime);
-            await client.post(`/files/${init.fileId}/upload/confirm`, undefined, { params: { versionId: init.versionId } });
+            try {
+              await client.post(`/files/${init.fileId}/upload/confirm`, undefined, { params: { versionId: init.versionId } });
+            } catch (err) {
+              // The bytes are stored. With the ids the caller can still use elnora_files_confirmUpload.
+              return { ...fail(u.fileName, err), fileId: init.fileId, versionId: init.versionId };
+            }
             return {
               id: u.fileName,
               ok: true,
@@ -153,7 +186,7 @@ export function registerBulkTools(
               },
             };
           } catch (err) {
-            return { id: u.fileName, ok: false, error: handleApiError(err) };
+            return fail(u.fileName, err);
           }
         });
         return summarize(outcomes);
@@ -172,6 +205,7 @@ export function registerBulkTools(
       }
 
       const outcomes = await mapConcurrent(p.ids, conc, async (id): Promise<ItemOutcome> => {
+        if (rateLimited) return notAttempted(id);
         try {
           let data: unknown;
           switch (p.action) {
@@ -208,7 +242,7 @@ export function registerBulkTools(
           }
           return { id, ok: true, data };
         } catch (err) {
-          return { id, ok: false, error: handleApiError(err) };
+          return fail(id, err);
         }
       });
 

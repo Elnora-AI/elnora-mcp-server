@@ -4,19 +4,24 @@ import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middlew
 import { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import express, { Request, Response, NextFunction } from "express";
-import rateLimit, { ipKeyGenerator } from "express-rate-limit";
+import rateLimit, { ipKeyGenerator, MemoryStore, type Options } from "express-rate-limit";
 import { ElnoraConfig } from "./types.js";
 import { ElnoraApiClient } from "./services/elnora-api-client.js";
 import { ElnoraOAuthProvider } from "./auth/provider.js";
 import { createElnoraServer } from "./server.js";
 import { corsMiddleware } from "./middleware/cors.js";
-import { SUPPORTED_SCOPES } from "./constants.js";
+import { DEFAULT_SIGN_IN_SCOPES } from "./constants.js";
 import { logAuthEvent } from "./middleware/tool-logging.js";
 import { TokenStore } from "./auth/token-store.js";
 import { resolveApiKeyFromHeaders } from "./auth/api-key-header.js";
-import { validateApiKey } from "./auth/validate-api-key.js";
+import { KeyCheckUnavailableError, validateApiKey } from "./auth/validate-api-key.js";
 import { authzBindingCookieName, readSingleCookie, bindingCookieOptions } from "./auth/authz-binding.js";
 import { renderConsentErrorPage, CONSENT_CSP } from "./auth/consent-page.js";
+
+/** Rate-limit key of the client's address. Addresses of one IPv6 network share a key. */
+function clientAddressKey(req: Request): string {
+  return ipKeyGenerator(req.ip || req.socket.remoteAddress || "unresolved");
+}
 
 /**
  * Build the Express app with all middleware and routes. Lifecycle (store connection, listen,
@@ -36,12 +41,14 @@ export function createApp(
 
   // --- Security middleware (CoSAI MCP-T7) ---
   app.use(corsMiddleware(config));
+  // Flood guard before sign-in. People in one office can share an address, so it is well above the
+  // per-person budget below.
   app.use("/mcp", rateLimit({
     windowMs: 60_000,
-    limit: 150,
-    standardHeaders: false,
+    limit: 1_500,
+    standardHeaders: "draft-7",
     legacyHeaders: false,
-    keyGenerator: (req) => ipKeyGenerator(req.ip || req.socket.remoteAddress || "unresolved"),
+    keyGenerator: clientAddressKey,
     message: { error: "rate_limit_exceeded", error_description: "Too many requests. Please retry later." },
   }));
   app.use("/register", express.json({ limit: "16kb" }));
@@ -80,7 +87,7 @@ export function createApp(
       provider,
       issuerUrl,
       resourceServerUrl: mcpServerUrl,
-      scopesSupported: [...SUPPORTED_SCOPES],
+      scopesSupported: [...DEFAULT_SIGN_IN_SCOPES],
       resourceName: "Elnora MCP Server",
       serviceDocumentationUrl: new URL("https://github.com/Elnora-AI/elnora-mcp-server"),
     }),
@@ -185,13 +192,18 @@ export function createApp(
     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpServerUrl),
   });
 
+  // Counts the API key checks per client address that the validation cache cannot answer.
+  const keyCheckStore = new MemoryStore();
+  keyCheckStore.init({ windowMs: 60_000 } as Options); // init reads only windowMs
+
   /**
    * Middleware 1: API key authentication (runs first).
    * Accepts an Elnora API key from either `X-API-Key` or an
    * `Authorization: Bearer elnora_live_...` header (see resolveApiKeyFromHeaders).
    * If a key is present it is validated against the platform: valid → sets auth
-   * context and calls next(); invalid → 401. A bearer value that is NOT an API
-   * key (a real OAuth token) yields no key here and falls through to OAuth.
+   * context and calls next(); invalid → 401; no answer about the key → 503; too many
+   * unknown keys from one address → 429. A bearer value that is NOT an API key (a real
+   * OAuth token) yields no key here and falls through to OAuth.
    */
   async function apiKeyAuthMiddleware(req: Request, res: Response, next: NextFunction): Promise<void> {
     const token = resolveApiKeyFromHeaders(req.headers["x-api-key"], req.headers["authorization"]);
@@ -204,7 +216,28 @@ export function createApp(
     }
 
     // Validate against the platform (CoSAI MCP-T7)
-    const result = await validateApiKey(token, config, store);
+    let result: Awaited<ReturnType<typeof validateApiKey>>;
+    try {
+      result = await validateApiKey(token, config, store, { store: keyCheckStore, key: clientAddressKey(req) });
+    } catch (err) {
+      if (!(err instanceof KeyCheckUnavailableError)) {
+        next(err);
+        return;
+      }
+      res.setHeader("Retry-After", String(err.retryAfterSeconds));
+      if (err.reason === "too_many_checks") {
+        res.status(429).json({
+          error: "rate_limit_exceeded",
+          error_description: "Too many API key checks from this address. The key was not rejected. Please retry later.",
+        });
+        return;
+      }
+      res.status(503).json({
+        error: "temporarily_unavailable",
+        error_description: "Elnora could not check this API key right now. The key was not rejected. Please retry.",
+      });
+      return;
+    }
 
     if (!result) {
       logAuthEvent("api_key_rejected", "unknown");
@@ -227,7 +260,7 @@ export function createApp(
       scopes: result.scopes,
       extra: {
         isApiKeyAuth: true,
-        ...(result.organizationId ? { organizationId: result.organizationId } : {}),
+        userId: result.userId,
       },
     } satisfies AuthInfo;
 
@@ -252,15 +285,15 @@ export function createApp(
 
   // Post-auth per-principal limiter. This deliberately runs only after authentication:
   // unauthenticated traffic is governed by the pre-auth per-IP limiter above, while valid
-  // credentials get a stable user/org bucket that cannot be reset by rotating tokens.
+  // credentials get one bucket per person that cannot be reset by rotating tokens or keys.
   const mcpPostAuthLimiter = rateLimit({
     windowMs: 60_000,
     limit: 150,
     standardHeaders: "draft-7",
     legacyHeaders: false,
     keyGenerator: (req) => {
-      const organizationId = req.auth?.extra?.organizationId;
-      if (typeof organizationId === "string" && organizationId) return `org:${organizationId}`;
+      const userId = req.auth?.extra?.userId;
+      if (typeof userId === "string" && userId) return `user:${userId}`;
       return `client:${req.auth?.clientId ?? "unauthenticated"}`;
     },
     message: { error: "rate_limit_exceeded", error_description: "Too many requests. Please retry later." },
@@ -331,6 +364,23 @@ export function createApp(
   });
   app.delete("/mcp", (_req, res) => {
     res.status(405).json({ error: "method_not_allowed", error_description: "Stateless server — sessions not supported" });
+  });
+
+  // MCP clients read JSON-RPC errors, not HTML pages: tell them what to do with a too large tool call.
+  app.use((err: { type?: string }, req: Request, res: Response, next: NextFunction) => {
+    if (err.type !== "entity.too.large" || req.path !== "/mcp") {
+      next(err);
+      return;
+    }
+    res.status(413).json({
+      jsonrpc: "2.0",
+      error: {
+        code: -32600,
+        message:
+          "Request is larger than 1 MB. Send files up to about 700 KB inline. For larger files use elnora_files_upload, PUT the bytes to the returned URL, then elnora_files_confirmUpload.",
+      },
+      id: null,
+    });
   });
 
   return app;

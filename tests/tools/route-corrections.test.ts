@@ -72,10 +72,11 @@ describe("route corrections & security removals", () => {
   ])("elnora_files_run normalizes language %s → %s", async (input, expected) => {
     const { client, invoke } = makeServerWithSpyClient();
     await invoke("elnora_files_run", { fileId: FILE_ID, taskId: TASK_ID, language: input });
-    expect(client.post).toHaveBeenCalledWith(`/files/${FILE_ID}/run`, {
-      taskId: TASK_ID,
-      language: expected,
-    });
+    expect(client.post).toHaveBeenCalledWith(
+      `/files/${FILE_ID}/run`,
+      { taskId: TASK_ID, language: expected },
+      { timeout: 120_000 },
+    );
   });
 
   it("elnora_connections(action='create') omits partnerId from schema and payload", async () => {
@@ -102,7 +103,7 @@ describe("route corrections & security removals", () => {
     );
   });
 
-  it("excludes SystemAdmin and InteractiveUserOnly tools from registration", () => {
+  it("excludes staff-only and browser-only tools from registration", () => {
     const { tools } = makeServerWithSpyClient();
     const removed = [
       "elnora_account_delete",

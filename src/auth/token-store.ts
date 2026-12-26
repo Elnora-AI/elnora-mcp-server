@@ -1,4 +1,4 @@
-import { AuthorizationSession, CachedApiKeyValidationResult, ApiKeyValidationResult, TokenRecord } from "../types.js";
+import { AuthorizationSession, CachedApiKeyValidationResult, ApiKeyValidationResult, TokenRecord, TokenValidation } from "../types.js";
 
 /**
  * Async storage interface for OAuth token state.
@@ -27,15 +27,14 @@ export interface TokenStore {
   setRefreshIndex(refreshToken: string, accessToken: string, ttlSeconds: number): Promise<void>;
   deleteRefreshIndex(refreshToken: string): Promise<void>;
 
-  // --- Validation cache (accessToken → epoch seconds) ---
-  getValidationCache(accessToken: string): Promise<number | undefined>;
-  setValidationCache(accessToken: string, epochSeconds: number, ttlSeconds: number): Promise<void>;
+  // --- Validation cache (accessToken → the platform's last answer) ---
+  getValidationCache(accessToken: string): Promise<TokenValidation | undefined>;
+  setValidationCache(accessToken: string, validation: TokenValidation, ttlSeconds: number): Promise<void>;
   deleteValidationCache(accessToken: string): Promise<void>;
 
   // --- API-key validation cache (keyHash → validated identity/scopes, or null for explicitly invalid keys) ---
-  // Separate from the OAuth validation cache above: OAuth caches "last
-  // validated at", this caches the full result so the caller can skip
-  // the validation round-trip entirely. Reads may encounter pre-scope cache entries.
+  // Separate from the OAuth validation cache above, which only remembers valid tokens: this one
+  // also remembers invalid keys. Reads may encounter pre-scope cache entries.
   getApiKeyValidation(keyHash: string): Promise<CachedApiKeyValidationResult | null | undefined>;
   setApiKeyValidation(keyHash: string, data: ApiKeyValidationResult | null, ttlSeconds: number): Promise<void>;
   deleteApiKeyValidation(keyHash: string): Promise<void>;

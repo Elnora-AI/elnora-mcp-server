@@ -30,10 +30,29 @@ function scrubCredentials(message: string): string {
 
 const MAX_ERROR_DETAIL_CHARS = 400;
 
+/** Bare codes that some platform routes answer with in `error`. All of them pass by themselves. */
+const ERROR_CODE_TEXTS = new Map([
+  ["run_elsewhere", "The run cannot be reached at this moment. Try again in a second."],
+  ["owner_unavailable", "The run could not be checked at this moment. Try again in a second."],
+  ["run_state_unavailable", "The run could not be checked at this moment. Try again in a second."],
+]);
+
+/** `{ Field: ["text"] }` of a validation answer as "Field: text; Field: text". */
+function joinFieldErrors(errors: unknown): string {
+  if (errors === null || typeof errors !== "object") return "";
+  return Object.entries(errors)
+    .flatMap(([field, texts]) =>
+      (Array.isArray(texts) ? texts : [])
+        .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+        .map((t) => (field ? `${field}: ${t.trim()}` : t.trim())),
+    )
+    .join("; ");
+}
+
 /**
  * Extract a client-facing error detail from common backend response shapes
- * (`messages[]`, `message`, `detail`, `error`, or plain-string bodies), scrubbed of
- * credentials and bounded in length.
+ * (`messages[]`, `errors{}`, `message`, `detail`, `error`, or plain-string bodies), scrubbed of
+ * credentials and bounded in length. `title` is not read: it only repeats the status.
  */
 function extractErrorDetail(data: unknown): string {
   let raw = "";
@@ -47,6 +66,7 @@ function extractErrorDetail(data: unknown): string {
         .map((m) => m.trim())
         .join(", ");
     }
+    if (!raw) raw = joinFieldErrors(obj.errors);
     if (!raw && typeof obj.message === "string" && obj.message.trim().length > 0) {
       raw = obj.message.trim();
     }
@@ -54,7 +74,8 @@ function extractErrorDetail(data: unknown): string {
       raw = obj.detail.trim();
     }
     if (!raw && typeof obj.error === "string" && obj.error.trim().length > 0) {
-      raw = obj.error.trim();
+      const code = obj.error.trim();
+      raw = ERROR_CODE_TEXTS.get(code) ?? code;
     }
   }
   if (!raw) return "";
@@ -63,6 +84,10 @@ function extractErrorDetail(data: unknown): string {
     return `${scrubbed.slice(0, MAX_ERROR_DETAIL_CHARS - 3)}...`;
   }
   return scrubbed;
+}
+
+export function isRateLimited(error: unknown): boolean {
+  return axios.isAxiosError(error) && error.response?.status === 429;
 }
 
 export function handleApiError(error: unknown): string {

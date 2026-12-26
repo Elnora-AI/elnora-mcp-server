@@ -24,7 +24,7 @@ export function withGuard<T extends Record<string, unknown>>(
       return {
         content: [{
           type: "text" as const,
-          text: `Error: Insufficient scope. Missing: tool_not_registered:${toolName}. Re-authenticate with the required scopes.`,
+          text: `Error: Insufficient scope. Missing: tool_not_registered:${toolName}.`,
         }],
         isError: true,
       };
@@ -33,11 +33,14 @@ export function withGuard<T extends Record<string, unknown>>(
     const requiredScopes = getRequiredScopesForCall(toolName, params) ?? baseRequired;
     const isPublic = requiredScopes.length === 0;
 
-    // Binary/CSV download tools already enforce strict bounded stream caps (2-5 MB);
+    // Content and CSV download tools already enforce strict bounded stream caps (2-5 MB);
     // give them a matching character ceiling so valid base64/CSV payloads are never sliced mid-encoding.
     const action = typeof params.action === "string" ? params.action : "";
     const isBoundedPayloadTool =
       toolName === "elnora_files_download" ||
+      toolName === "elnora_files_content" ||
+      toolName === "elnora_files_versionContent" ||
+      toolName === "elnora_tasks_attachmentContent" ||
       (toolName === "elnora_orgs_export" && action === "download") ||
       (toolName === "elnora_credits_usage" && action.endsWith("Csv"));
 
@@ -58,7 +61,11 @@ export function withGuard<T extends Record<string, unknown>>(
       return {
         content: [{
           type: "text" as const,
-          text: `Error: Insufficient scope. Missing: ${missing.join(", ")}. Re-authenticate with the required scopes.`,
+          text:
+            `Error: Insufficient scope. This connection does not have ${missing.join(", ")}. ` +
+            "API key: create a key with that scope in the Elnora web app. " +
+            "Hosted (web) connectors are read-only: use an API key or a local client. " +
+            "Otherwise sign in again and allow it.",
         }],
         isError: true,
       };

@@ -7,8 +7,7 @@ import { withGuard } from "./with-guard.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
 /**
- * Identity & Account tools — SystemAdmin-only routes and account deletion are excluded
- * (account deletion requires an interactive user session).
+ * Identity & Account tools — staff-only routes and account deletion (browser-only) are excluded.
  */
 export function registerAccountTools(
   server: McpServer,

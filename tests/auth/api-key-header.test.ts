@@ -31,6 +31,14 @@ describe("resolveApiKeyFromHeaders", () => {
     expect(resolveApiKeyFromHeaders(KEY, `Bearer ${other}`)).toBe(KEY);
   });
 
+  it("falls through to the Authorization header when X-API-Key is empty or blank", () => {
+    for (const blank of ["", "  "]) {
+      expect(resolveApiKeyFromHeaders(blank, `Bearer ${KEY}`)).toBe(KEY);
+      expect(resolveApiKeyFromHeaders(blank, `Bearer ${OAUTH_TOKEN}`)).toBeUndefined();
+      expect(resolveApiKeyFromHeaders(blank, undefined)).toBeUndefined();
+    }
+  });
+
   it("handles array-valued headers (takes the first)", () => {
     expect(resolveApiKeyFromHeaders([KEY, "ignored"], undefined)).toBe(KEY);
   });

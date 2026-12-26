@@ -8,7 +8,7 @@ import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 
 /**
  * Secrets metadata inspection tool (read-only, zero secret values ever returned).
- * Creating, rotating, deleting, checking, pausing, or resuming secrets is strictly InteractiveUserOnly.
+ * Creating, rotating, deleting, checking, pausing, or resuming secrets is browser-only.
  */
 export function registerSecretTools(
   server: McpServer,

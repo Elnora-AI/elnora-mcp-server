@@ -150,6 +150,19 @@ describe("ElnoraOAuthProvider — advanced flows", () => {
       expect(authInfo.token).toBe(tokens.access_token);
     });
 
+    it.each([
+      ["user_id", { valid: true, user_id: 42 }],
+      ["userId", { valid: true, userId: "42" }],
+    ])("verifyAccessToken returns the platform user id, also from the cache (%s)", async (_name, answer) => {
+      const { tokens } = await issueTokens(provider);
+      vi.mocked(axios.post).mockResolvedValueOnce({ data: answer });
+
+      expect((await provider.verifyAccessToken(tokens.access_token)).extra).toEqual({ userId: "42" });
+      const calls = vi.mocked(axios.post).mock.calls.length;
+      expect((await provider.verifyAccessToken(tokens.access_token)).extra).toEqual({ userId: "42" });
+      expect(vi.mocked(axios.post).mock.calls.length).toBe(calls);
+    });
+
     it("throws for expired token", async () => {
       const { tokens } = await issueTokens(provider);
 
@@ -404,7 +417,7 @@ describe("ElnoraOAuthProvider — advanced flows", () => {
       expect(await provider.getPlatformToken(tokens.access_token)).toBe("platform-token-123");
     });
 
-    it("uses refreshed platform token on subsequent validation", async () => {
+    it("the call after an in-place renewal asks the platform again and gets the user id", async () => {
       const { tokens } = await issueTokens(provider);
 
       // First call: platform token expired, refresh succeeds
@@ -412,12 +425,14 @@ describe("ElnoraOAuthProvider — advanced flows", () => {
       vi.mocked(axios.post).mockResolvedValueOnce({
         data: { access_token: "new-platform-token", refresh_token: "new-refresh" },
       });
-
       await provider.verifyAccessToken(tokens.access_token);
 
-      // Second call: should use cached validation (no platform call needed)
+      // Second call: the renewal named no user, so the platform is asked about the new token
+      vi.mocked(axios.post).mockResolvedValueOnce({ data: { valid: true, user_id: 42 } });
       const authInfo = await provider.verifyAccessToken(tokens.access_token);
       expect(authInfo.token).toBe(tokens.access_token);
+      expect(authInfo.extra).toEqual({ userId: "42" });
+      expect(vi.mocked(axios.post)).toHaveBeenLastCalledWith(config.tokenValidationUrl, { token: "new-platform-token" }, expect.anything());
     });
 
     it("getPlatformToken returns refreshed token after refresh", async () => {

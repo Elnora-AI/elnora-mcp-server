@@ -92,8 +92,10 @@ function providerFor(tokenValidationPath = "/auth/validate-token"): ElnoraOAuthP
 }
 
 describe("platform requests do not follow redirects", () => {
-  it("API key validation rejects the key", async () => {
-    expect(await validateApiKey(`elnora_live_${"a".repeat(32)}`, configFor("/auth/validate-token"), store)).toBeNull();
+  it("API key validation fails closed", async () => {
+    await expect(validateApiKey(`elnora_live_${"a".repeat(32)}`, configFor("/auth/validate-token"), store)).rejects.toMatchObject({
+      reason: "platform_unavailable",
+    });
     expect(reachedElsewhere).toEqual([]);
   });
 

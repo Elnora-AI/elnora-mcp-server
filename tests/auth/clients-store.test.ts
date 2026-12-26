@@ -43,7 +43,7 @@ describe("InMemoryClientsStore", () => {
     }
   });
 
-  it("accepts the full advertised 28-scope SUPPORTED_SCOPES list in DCR scope metadata", () => {
+  it("accepts the full 28-scope SUPPORTED_SCOPES list in DCR scope metadata", () => {
     const store = new InMemoryClientsStore();
     const allScopes = SUPPORTED_SCOPES.join(" ");
     expect(allScopes.length).toBeGreaterThan(256);

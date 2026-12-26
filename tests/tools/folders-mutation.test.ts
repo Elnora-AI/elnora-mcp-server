@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
+import type { z } from "zod";
 import { createElnoraServer, RequestContext } from "../../src/server.js";
 import { ALL_SCOPES } from "../../src/constants.js";
 import type { ElnoraApiClient } from "../../src/services/elnora-api-client.js";
@@ -17,9 +18,12 @@ function makeServerWithSpyClient() {
   } as unknown as ElnoraApiClient;
   const ctx: RequestContext = { client, clientId: "test", scopes: ALL_SCOPES };
   const server = createElnoraServer(() => ctx);
-  const tools = (server as unknown as { _registeredTools: Record<string, { handler: (args: unknown, extra: unknown) => unknown }> })._registeredTools;
+  const tools = (server as unknown as {
+    _registeredTools: Record<string, { inputSchema: z.ZodObject; handler: (args: unknown, extra: unknown) => unknown }>;
+  })._registeredTools;
   const invoke = (name: string, args: Record<string, unknown>) => tools[name].handler(args, {});
-  return { client, invoke };
+  const accepts = (name: string, args: Record<string, unknown>) => tools[name].inputSchema.safeParse(args).success;
+  return { client, invoke, accepts };
 }
 
 const FOLDER_ID = "c3d4e5f6-a7b8-4c9d-8e0f-2a3b4c5d6e7f";
@@ -27,13 +31,22 @@ const PARENT_ID = "d5c4b3a2-f6e5-4b7a-9d8c-1f0e2a3b4c5d";
 const PROJECT_ID = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
 
 describe("elnora_folders_create", () => {
-  it("defaults to POST /folders (KB)", async () => {
-    const { client, invoke } = makeServerWithSpyClient();
-    await invoke("elnora_folders_create", { name: "New" });
-    expect(client.post).toHaveBeenCalledWith(`/folders`, { name: "New" });
+  it("create needs a parent folder", () => {
+    const { accepts } = makeServerWithSpyClient();
+    expect(accepts("elnora_folders_create", { name: "New", parentId: PARENT_ID })).toBe(true);
+    expect(accepts("elnora_folders_create", { name: "New" })).toBe(false);
   });
 
-  it("includes parentFolderId when parentId is provided", async () => {
+  it.each([
+    ["elnora_folders_create", { parentId: PARENT_ID }],
+    ["elnora_folders_rename", { folderId: FOLDER_ID }],
+  ])("%s refuses a name of 101 characters", (tool, args) => {
+    const { accepts } = makeServerWithSpyClient();
+    expect(accepts(tool, { ...args, name: "n".repeat(100) })).toBe(true);
+    expect(accepts(tool, { ...args, name: "n".repeat(101) })).toBe(false);
+  });
+
+  it("POST /folders (KB) with parentFolderId", async () => {
     const { client, invoke } = makeServerWithSpyClient();
     await invoke("elnora_folders_create", { name: "Sub", parentId: PARENT_ID });
     expect(client.post).toHaveBeenCalledWith(`/folders`, { name: "Sub", parentFolderId: PARENT_ID });

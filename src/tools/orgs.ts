@@ -10,7 +10,7 @@ import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 const invitationTokenSchema = z.string().length(43).regex(/^[A-Za-z0-9_-]+$/).describe("Invitation token");
 
 /**
- * Organization tools — SystemAdmin-only routes (create/delete/listAll/setStripe) and
+ * Organization tools — staff-only routes (create/delete/listAll/setStripe) and
  * membership/invitation mutations (invite/updateRole/removeMember/cancelInvite/resendInvite/acceptInvite)
  * are excluded so organization membership changes require an interactive browser session.
  * Includes SSO read (`orgs_sso`) and org export lifecycle (`orgs_export`).
@@ -63,24 +63,17 @@ export function registerOrgTools(
     "elnora_orgs_update",
     {
       title: "elnora_orgs_update",
-      description: "Update an organization's name or description.",
+      description: "Update an organization's name.",
       inputSchema: {
         orgId: z.string().uuid().describe("Organization UUID"),
-        name: z.string().min(1).max(200).optional().describe("New name"),
-        description: z.string().max(2000).optional().describe("New description"),
+        name: z.string().min(1).max(200).describe("New name"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
-    withGuard("elnora_orgs_update", getContext, async ({ orgId, name, description }) => {
+    withGuard("elnora_orgs_update", getContext, async ({ orgId, name }) => {
       try {
-        const body: Record<string, string> = {};
-        if (name !== undefined) body.name = name;
-        if (description !== undefined) body.description = description;
-        if (Object.keys(body).length === 0) {
-          return { content: [{ type: "text" as const, text: "Error: At least one field (name or description) must be provided." }], isError: true };
-        }
-        const result = await getClient().put(`/organizations/${orgId}`, body);
+        const result = await getClient().put(`/organizations/${orgId}`, { name });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
@@ -116,7 +109,7 @@ export function registerOrgTools(
       description: "Search the member directory of an organization (for sharing files/folders).",
       inputSchema: {
         orgId: z.string().uuid().describe("Organization UUID"),
-        query: z.string().max(200).optional().describe("Optional name/email search filter"),
+        query: z.string().max(200).optional().describe("Name or e-mail to search for, at least 2 characters"),
         q: z.string().max(200).optional().describe("Alias for query"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
@@ -124,8 +117,11 @@ export function registerOrgTools(
     },
     withGuard("elnora_orgs_directory", getContext, async ({ orgId, query, q }) => {
       try {
-        const term = query ?? q;
-        const result = await getClient().get(`/organizations/${orgId}/members/directory`, term ? { q: term } : undefined);
+        const term = (query ?? q ?? "").trim();
+        if (term.length < 2) {
+          return { content: [{ type: "text" as const, text: "Error: Give at least 2 characters of a name or e-mail. To list members use elnora_orgs_members (not every role may)." }], isError: true };
+        }
+        const result = await getClient().get(`/organizations/${orgId}/members/directory`, { q: term });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
@@ -168,7 +164,7 @@ export function registerOrgTools(
     withGuard("elnora_orgs_setDefault", getContext, async ({ orgId }) => {
       try {
         const result = await getClient().put(`/organizations/${orgId}/set-default`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+        return { content: [{ type: "text" as const, text: JSON.stringify(result ?? { defaultSet: true, orgId }) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
@@ -287,7 +283,7 @@ export function registerOrgTools(
     "elnora_orgs_export",
     {
       title: "elnora_orgs_export",
-      description: "Request, check status, or download a compliance data export for an organization (requires orgs:export).",
+      description: "Request, check status, or download a compliance data export for an organization (requires orgs:export). A request e-mails every Owner of the organization.",
       inputSchema: {
         action: z.enum(["request", "status", "download"]).describe("Export action"),
         orgId: z.string().uuid().describe("Organization UUID"),

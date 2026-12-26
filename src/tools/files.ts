@@ -1,22 +1,25 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import axios from "axios";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError } from "../services/error-handler.js";
 import { withGuard } from "./with-guard.js";
-import { CHARACTER_LIMIT } from "../constants.js";
+import { inlineFilePayload, MAX_INLINE_DOWNLOAD_BYTES } from "./file-payload.js";
+import { CHARACTER_LIMIT, LONG_REQUEST_TIMEOUT_MS } from "../constants.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 import {
   FORMAT_COUNT,
   isHazardFilename,
-  isBinaryFilename,
   guessMimeType,
   extractExtension,
 } from "../lib/formats.generated.js";
 
-const MAX_INLINE_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB inline over MCP JSON-RPC
-const MAX_INLINE_DOWNLOAD_BYTES = 5 * 1024 * 1024; // 5 MB inline return cap
+// Total per call. As base64 it fits in the 1 MB that a request may have.
+export const MAX_INLINE_UPLOAD_BYTES = 700 * 1024;
+export const INLINE_UPLOAD_LIMIT_ERROR =
+  "Error: Inline uploads are limited to about 700 KB per call. For larger files use elnora_files_upload, PUT the bytes to its uploadUrl, then elnora_files_confirmUpload.";
 
 const RUN_LANGUAGE_MAP: Record<string, string> = {
   python: "Python",
@@ -30,6 +33,40 @@ const RUN_LANGUAGE_MAP: Record<string, string> = {
 function normalizeRunLanguage(language: string): string {
   const trimmed = language.trim();
   return RUN_LANGUAGE_MAP[trimmed.toLowerCase()] ?? trimmed;
+}
+
+const textReplaceOpSchema = z.object({
+  kind: z.literal("text.replace"),
+  from: z.number().int().min(0).describe("Start offset in the base text, in UTF-16 code units, without a BOM"),
+  to: z.number().int().min(0).describe("End offset, exclusive (same as 'from' to insert only)"),
+  expect: z.string().describe("The base text between 'from' and 'to', exactly"),
+  insert: z.string().describe("The new text (empty to delete)"),
+});
+
+const officeTextOpSchema = z.object({
+  kind: z.literal("office.text"),
+  part: z.string().describe("'part' of the paragraph, from elnora_files_officeText"),
+  anchor: z.string().describe("'anchor' of the paragraph, from elnora_files_officeText"),
+  expect: z.string().describe("The whole paragraph's text now, exactly"),
+  insert: z.string().describe("The whole paragraph's new text"),
+});
+
+const editOpSchema = z.discriminatedUnion("kind", [textReplaceOpSchema, officeTextOpSchema]);
+
+/** The content routes answer with a signed storage link. Return what it points to, never the link. */
+async function readContent(client: ElnoraApiClient, path: string, ids: { fileId: string; versionId?: string }) {
+  const answer = await client.get<{ downloadUrl?: string; versionId?: string } | null>(path);
+  if (!answer?.downloadUrl) {
+    return { content: [{ type: "text" as const, text: "Error: The platform returned no content for this file." }], isError: true };
+  }
+  const download = await client.getPresignedBytes(answer.downloadUrl, MAX_INLINE_DOWNLOAD_BYTES);
+  const payload = inlineFilePayload({ versionId: answer.versionId, ...ids }, download, { maxBytes: MAX_INLINE_DOWNLOAD_BYTES });
+  return { content: [{ type: "text" as const, text: JSON.stringify(payload) }] };
+}
+
+/** Sign-in, credits or request limit: the next call would be refused for the same reason. */
+function refusesEveryCall(error: unknown): boolean {
+  return axios.isAxiosError(error) && [401, 402, 429].includes(error.response?.status ?? 0);
 }
 
 /**
@@ -128,7 +165,7 @@ export function registerFileTools(
     "elnora_files_content",
     {
       title: "elnora_files_content",
-      description: "Get the text content of a text-based file.",
+      description: "Get a file's content (up to 5 MB): UTF-8 text, or base64 for other formats.",
       inputSchema: {
         fileId: z.string().uuid().describe("File UUID"),
         ...OUTPUT_OPTIONS_SCHEMA,
@@ -137,8 +174,7 @@ export function registerFileTools(
     },
     withGuard("elnora_files_content", getContext, async ({ fileId }) => {
       try {
-        const result = await getClient().getFileContent(fileId);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+        return await readContent(getClient(), `/files/${fileId}/content`, { fileId });
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
@@ -152,7 +188,7 @@ export function registerFileTools(
       description: "Create a new workspace file (optionally with initial text content).",
       inputSchema: {
         name: z.string().min(1).max(255).describe("Filename"),
-        folder: z.string().uuid().optional().describe("Folder UUID"),
+        folder: z.string().uuid().optional().describe("Library folder UUID (from elnora_library_folders). To put a file in a Knowledge Base folder use elnora_files_uploadContent with folderId."),
         type: z.string().default("document").describe("File type: document, protocol, or upload"),
         description: z.string().max(2000).optional().describe("Optional description"),
         contentType: z.string().max(100).optional().describe("Optional MIME type (auto-detected from 449-format catalog if omitted)"),
@@ -215,9 +251,8 @@ export function registerFileTools(
           fileSizeBytes,
           contentType: contentType ?? guessMimeType(fileName),
         };
-        if (folderId) body.folderId = folderId;
         if (taskId) body.taskId = taskId;
-        const result = await getClient().post("/files/upload", body);
+        const result = await getClient().post(folderId ? `/folders/${folderId}/files/upload` : "/files/upload", body);
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
@@ -230,7 +265,7 @@ export function registerFileTools(
     {
       title: "elnora_files_uploadContent",
       description:
-        "Complete end-to-end 3-stage upload (initiate → presigned PUT → confirm with versionId) for ANY supported file format (text UTF-8 or binary base64, up to 10 MB inline).",
+        "Complete end-to-end 3-stage upload (initiate → presigned PUT → confirm with versionId) for ANY supported file format (text UTF-8 or binary base64, up to about 700 KB per call). For larger files use elnora_files_upload, PUT the bytes to its uploadUrl, then elnora_files_confirmUpload.",
       inputSchema: {
         fileName: z.string().min(1).max(255).describe("Filename with extension (e.g. report.pdf, sample.fastq.gz, plate.xlsx, image.ome.tif)"),
         content: z.string().min(1).describe("File contents as UTF-8 text or base64 (set encoding='base64' for binary files)"),
@@ -255,7 +290,7 @@ export function registerFileTools(
       }
       if (bytes.byteLength > MAX_INLINE_UPLOAD_BYTES) {
         return {
-          content: [{ type: "text" as const, text: `Error: Inline upload exceeds ${MAX_INLINE_UPLOAD_BYTES} bytes. Use elnora_files_upload + external PUT + elnora_files_confirmUpload for larger files.` }],
+          content: [{ type: "text" as const, text: INLINE_UPLOAD_LIMIT_ERROR }],
           isError: true,
         };
       }
@@ -324,19 +359,39 @@ export function registerFileTools(
           };
         }
       }
-      try {
-        const prepared = items.map((i) => ({
-          fileName: i.fileName,
-          fileSizeBytes: i.fileSizeBytes,
-          contentType: i.contentType ?? guessMimeType(i.fileName),
-          ...(i.folderId ? { folderId: i.folderId } : {}),
-          ...(i.taskId ? { taskId: i.taskId } : {}),
-        }));
-        const result = await getClient().post("/files/upload/batch", { items: prepared });
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
+      // The platform takes one folder per call, so each folder's items go together.
+      const groups = new Map<string | undefined, number[]>();
+      items.forEach(({ folderId }, index) => groups.set(folderId, [...(groups.get(folderId) ?? []), index]));
+
+      const client = getClient();
+      const results: unknown[] = items.map(({ fileName }) => ({ status: "failed", fileName, error: "Not attempted" }));
+      let anyAccepted = false;
+      let lastError: unknown;
+      for (const [folderId, indexes] of groups) {
+        try {
+          const answer = await client.post<{ items: unknown[] }>(
+            folderId ? `/folders/${folderId}/files/upload/batch` : "/files/upload/batch",
+            {
+              items: indexes.map((i) => ({
+                fileName: items[i].fileName,
+                fileSizeBytes: items[i].fileSizeBytes,
+                contentType: items[i].contentType ?? guessMimeType(items[i].fileName),
+                ...(items[i].taskId ? { taskId: items[i].taskId } : {}),
+              })),
+            },
+          );
+          indexes.forEach((i, n) => { results[i] = answer.items[n]; });
+          anyAccepted = true;
+        } catch (error) {
+          lastError = error;
+          for (const i of indexes) results[i] = { status: "failed", fileName: items[i].fileName, error: handleApiError(error) };
+          if (refusesEveryCall(error)) break;
+        }
       }
+      if (!anyAccepted) {
+        return { content: [{ type: "text" as const, text: handleApiError(lastError) }], isError: true };
+      }
+      return { content: [{ type: "text" as const, text: JSON.stringify({ items: results }) }] };
     }),
   );
 
@@ -376,65 +431,9 @@ export function registerFileTools(
     },
     withGuard("elnora_files_download", getContext, async ({ fileId, encoding }) => {
       try {
-        const { data: bytes, contentType, headers, exceededLimit, sizeBytes } = await getClient().getBytes(
-          `/files/${fileId}/download`,
-          undefined,
-          MAX_INLINE_DOWNLOAD_BYTES,
-        );
-        const contentDisposition = headers["content-disposition"];
-        const filenameMatch = contentDisposition?.match(/filename\*?=(?:UTF-8''|")?([^";\r\n"]+)/i);
-        let fileName: string | undefined;
-        if (filenameMatch) {
-          const rawName = filenameMatch[1].replace(/"$/, "");
-          try {
-            fileName = decodeURIComponent(rawName);
-          } catch {
-            fileName = rawName;
-          }
-        }
-
-        if (exceededLimit || bytes.byteLength > MAX_INLINE_DOWNLOAD_BYTES) {
-          return {
-            content: [{
-              type: "text" as const,
-              text: JSON.stringify({
-                fileId,
-                fileName,
-                contentType,
-                sizeBytes,
-                truncated: true,
-                hint: `File exceeds ${MAX_INLINE_DOWNLOAD_BYTES} byte inline MCP cap; use 'elnora files download ${fileId} --output-file <path>' via CLI to save full binary.`,
-              }),
-            }],
-          };
-        }
-
-        const sha256 = createHash("sha256").update(bytes).digest("hex");
-        const looksText =
-          encoding === "utf8" ||
-          (encoding === "auto" &&
-            !bytes.subarray(0, Math.min(bytes.length, 8192)).includes(0) &&
-            (contentType.startsWith("text/") ||
-              contentType.includes("json") ||
-              contentType.includes("xml") ||
-              contentType.includes("yaml") ||
-              (fileName !== undefined && !isBinaryFilename(fileName))));
-
-        const chosenEncoding = looksText ? "utf8" : "base64";
-        return {
-          content: [{
-            type: "text" as const,
-            text: JSON.stringify({
-              fileId,
-              fileName,
-              contentType,
-              sizeBytes: bytes.byteLength,
-              sha256,
-              encoding: chosenEncoding,
-              content: bytes.toString(chosenEncoding),
-            }),
-          }],
-        };
+        const download = await getClient().getBytes(`/files/${fileId}/download`, undefined, MAX_INLINE_DOWNLOAD_BYTES);
+        const payload = inlineFilePayload({ fileId }, download, { encoding, maxBytes: MAX_INLINE_DOWNLOAD_BYTES });
+        return { content: [{ type: "text" as const, text: JSON.stringify(payload) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
@@ -591,7 +590,7 @@ export function registerFileTools(
     "elnora_files_versionContent",
     {
       title: "elnora_files_versionContent",
-      description: "Get the raw content of a specific file version.",
+      description: "Get the content of a specific file version (up to 5 MB): UTF-8 text, or base64 for other formats.",
       inputSchema: {
         fileId: z.string().uuid().describe("File UUID"),
         versionId: z.string().uuid().describe("Version UUID"),
@@ -601,8 +600,7 @@ export function registerFileTools(
     },
     withGuard("elnora_files_versionContent", getContext, async ({ fileId, versionId }) => {
       try {
-        const result = await getClient().get(`/files/${fileId}/versions/${versionId}/content`);
-        return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+        return await readContent(getClient(), `/files/${fileId}/versions/${versionId}/content`, { fileId, versionId });
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
@@ -639,10 +637,10 @@ export function registerFileTools(
       inputSchema: {
         fileId: z.string().uuid().describe("File UUID"),
         baseVersionId: z.string().uuid().describe("Base version UUID the edits target"),
-        ops: z.array(z.record(z.string(), z.unknown())).max(1000).describe("Edit operations (text.replace or office.text)"),
+        ops: z.array(editOpSchema).min(1).max(1000).describe("Edit operations, all text.replace or all office.text. Sort text.replace by position, without overlaps."),
         encoding: z.string().max(32).optional().describe("Text encoding (default utf-8)"),
         bom: z.boolean().optional().describe("Whether base starts with a BOM"),
-        sessionId: z.string().max(128).optional().describe("Optional edit session ID"),
+        sessionId: z.string().uuid().optional().describe("Optional edit session UUID"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -665,7 +663,7 @@ export function registerFileTools(
     "elnora_files_officeText",
     {
       title: "elnora_files_officeText",
-      description: "Extract structured editable text runs from an Office document (DOCX/PPTX/XLSX).",
+      description: "Extract structured editable text runs from an Office document (DOCX/PPTX).",
       inputSchema: {
         fileId: z.string().uuid().describe("File UUID"),
         versionId: z.string().uuid().optional().describe("Optional specific version UUID"),
@@ -687,10 +685,10 @@ export function registerFileTools(
     "elnora_files_promote",
     {
       title: "elnora_files_promote",
-      description: "Promote a file to a new visibility level.",
+      description: "Makes the file visible to everyone in the organization. Cannot be undone.",
       inputSchema: {
         fileId: z.string().uuid().describe("File UUID"),
-        visibility: z.string().min(1).describe("Target visibility level"),
+        visibility: z.enum(["organization"]).describe("Target visibility level"),
         ...OUTPUT_OPTIONS_SCHEMA,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -976,7 +974,7 @@ export function registerFileTools(
     "elnora_files_extraction",
     {
       title: "elnora_files_extraction",
-      description: "Get text/OCR/Docling extraction status for an uploaded file.",
+      description: "Get text extraction (OCR) status for an uploaded file.",
       inputSchema: {
         fileId: z.string().uuid().describe("File UUID"),
         ...OUTPUT_OPTIONS_SCHEMA,
@@ -1018,7 +1016,7 @@ export function registerFileTools(
     "elnora_files_run",
     {
       title: "elnora_files_run",
-      description: "Execute a script/code file inside a task's E2B sandbox (requires files:write and messages:write).",
+      description: "Run a script file in a task's sandbox (requires files:write and messages:write).",
       inputSchema: {
         fileId: z.string().uuid().describe("Code file UUID"),
         taskId: z.string().uuid().describe("Task UUID providing the sandbox"),
@@ -1032,7 +1030,7 @@ export function registerFileTools(
       try {
         const body: Record<string, unknown> = { taskId, language: normalizeRunLanguage(language) };
         if (versionId) body.versionId = versionId;
-        const result = await getClient().post(`/files/${fileId}/run`, body);
+        const result = await getClient().post(`/files/${fileId}/run`, body, { timeout: LONG_REQUEST_TIMEOUT_MS });
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };

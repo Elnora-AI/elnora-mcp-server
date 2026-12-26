@@ -1,4 +1,4 @@
-// AUTO-GENERATED from elnora-platform/packages/formats/catalog.json — DO NOT EDIT BY HAND.
+// Generated from Elnora's format catalog. Do not edit by hand.
 // Formats catalogued: 449 | Compound extensions: 12 | Hazard extensions: 50
 
 export const FORMAT_CATALOG_COUNT = 449;
@@ -1022,7 +1022,7 @@ export function extensionOf(fileName: string | null | undefined): string {
 	return dot > 0 ? lower.slice(dot) : "";
 }
 
-/** Mirror SupportedFileFormats.IsRejected (including trailing dot/space strip). */
+/** True when the platform refuses this file name (ignores trailing dots and spaces). */
 export function isRejectedFormat(fileName: string | null | undefined): { rejected: boolean; reason?: string } {
 	const name = fileName ? baseName(fileName) : "";
 	if (!name || name === "." || name === "..") {
@@ -1053,7 +1053,7 @@ function normaliseMime(contentType: string | null | undefined): string | null {
 	return mime.length > 0 ? mime : null;
 }
 
-/** Mirror SupportedFileFormats.IsBinaryFile (asserted against packages/formats/binary-vectors.json). */
+/** True when a text body must not be written to this file. */
 export function isBinaryFile(
 	fileName: string | null | undefined,
 	contentType?: string | null,

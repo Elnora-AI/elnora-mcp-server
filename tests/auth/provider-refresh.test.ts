@@ -1,11 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { InvalidGrantError, InvalidTokenError, ServerError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { InvalidGrantError, InvalidScopeError, InvalidTokenError, ServerError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { ElnoraOAuthProvider } from "../../src/auth/provider.js";
 import { InMemoryTokenStore } from "../../src/auth/in-memory-token-store.js";
 import { InMemoryClientsStore } from "../../src/auth/clients-store.js";
 import type { ElnoraConfig } from "../../src/types.js";
 import { FakePlatform, httpError, networkError, rejectedRefresh } from "../helpers/fake-platform.js";
-import { startConsentedAuthorization } from "./consent-test-utils.js";
+import { normalizeScopes, RETIRED_SCOPES } from "../../src/constants.js";
+import { PREVIOUS_SCOPES, startConsentedAuthorization } from "./consent-test-utils.js";
 
 vi.mock("axios", () => ({
   default: {
@@ -152,6 +153,71 @@ describe("refresh renews the platform token pair", () => {
     expect(renewed.expires_in).toBeGreaterThan(3600 - 300 - 5);
     expect(renewed.expires_in).toBeLessThanOrEqual(3600 - 300);
     expect((await store.getTokenRecord(renewed.access_token))!.expiresAt).toBeLessThanOrEqual(renewedAt + 3600 - 300);
+  });
+});
+
+describe("refresh with a scope list", () => {
+  /** A signed-in client whose stored grant holds exactly these scope names. */
+  async function signInHolding(scopes: string[]) {
+    const { client, tokens } = await signIn();
+    const record = (await store.getTokenRecord(tokens.access_token))!;
+    await store.setTokenRecord(tokens.access_token, { ...record, scopes }, 3600);
+    return { client, tokens };
+  }
+
+  it("accepts the previous scope list after a new sign-in", async () => {
+    const { client, tokens } = await signInHolding(normalizeScopes(PREVIOUS_SCOPES));
+
+    const renewed = await provider.exchangeRefreshToken(client, tokens.refresh_token!, PREVIOUS_SCOPES);
+
+    expect(renewed.scope!.split(" ")).toEqual(normalizeScopes(PREVIOUS_SCOPES));
+    expect(renewed.scope!.split(" ").filter((scope) => RETIRED_SCOPES.has(scope))).toEqual([]);
+    expect((await store.getTokenRecord(renewed.access_token))!.scopes).toEqual(normalizeScopes(PREVIOUS_SCOPES));
+  });
+
+  it("accepts the previous scope list again and again", async () => {
+    const { client, tokens } = await signInHolding(PREVIOUS_SCOPES);
+
+    const first = await provider.exchangeRefreshToken(client, tokens.refresh_token!, PREVIOUS_SCOPES);
+    const second = await provider.exchangeRefreshToken(client, first.refresh_token!, PREVIOUS_SCOPES);
+    expect(second.access_token).toBeDefined();
+  });
+
+  it("accepts the legacy names the client first asked for", async () => {
+    const { client, tokens } = await signInHolding(["files:read"]);
+
+    const renewed = await provider.exchangeRefreshToken(client, tokens.refresh_token!, ["folders:read"]);
+    expect(renewed.scope).toBe("files:read");
+  });
+
+  it("names the granted scopes when the client sends none, without retired names", async () => {
+    const { client, tokens } = await signInHolding(["folders:read", "projects:read"]);
+
+    const renewed = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+    expect(renewed.scope).toBe("files:read");
+    await expect(provider.exchangeRefreshToken(client, renewed.refresh_token!, renewed.scope!.split(" "))).resolves.toBeDefined();
+  });
+
+  it.each([
+    ["a new name", ["files:read"], ["files:read", "files:write"]],
+    ["a legacy name for a wider scope", ["files:read"], ["folders:write"]],
+    ["a legacy name that stands for more than was granted", ["files:read"], ["search:read"]],
+    ["an unknown name", ["files:read"], ["files:read", "evil:scope"]],
+  ])("still refuses a wider scope (%s)", async (_case, held, asked) => {
+    const { client, tokens } = await signInHolding(held);
+
+    const attempt = provider.exchangeRefreshToken(client, tokens.refresh_token!, asked);
+    await expect(attempt).rejects.toBeInstanceOf(InvalidScopeError);
+    await expect(attempt).rejects.toThrow("Scope escalation not allowed");
+    expect(platform.presentedRefreshTokens()).toEqual([]);
+  });
+
+  it("refuses only retired names with invalid_scope", async () => {
+    const { client, tokens } = await signInHolding(PREVIOUS_SCOPES);
+
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!, ["projects:read"])).rejects.toBeInstanceOf(InvalidScopeError);
+    expect(platform.presentedRefreshTokens()).toEqual([]);
+    expect(await grantExists(tokens.access_token, tokens.refresh_token!)).toBe(true);
   });
 });
 

@@ -115,6 +115,30 @@ const REDACT_ARRAY_KEYS = new Set([
   "unsharepairs",
 ]);
 
+/** Parameters with a fixed set of values. */
+const CLEAR_KEYS = new Set([
+  "action",
+  "scope",
+  "role",
+  "status",
+  "encoding",
+  "language",
+  "visibility",
+  "type",
+  "range",
+  "granularity",
+  "metric",
+  "triggerkind",
+  "narrowto",
+]);
+const PLAIN_TOKEN = /^[A-Za-z0-9_.:-]{1,64}$/;
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/** Titles, names and file names can be confidential, so only ids and fixed values are logged in clear. */
+function isLoggable(normalizedKey: string, value: string): boolean {
+  return (normalizedKey.endsWith("id") || CLEAR_KEYS.has(normalizedKey) || UUID.test(value)) && PLAIN_TOKEN.test(value);
+}
+
 function sanitizeParams(params: Record<string, unknown>): Record<string, unknown> {
   const sanitized: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(params)) {
@@ -126,7 +150,7 @@ function sanitizeParams(params: Record<string, unknown>): Record<string, unknown
     } else if (REDACT_ARRAY_KEYS.has(normalizedKey)) {
       sanitized[key] = Array.isArray(value) ? `[${value.length} items]` : typeof value;
     } else if (typeof value === "string") {
-      sanitized[key] = sanitizeLogValue(value);
+      sanitized[key] = isLoggable(normalizedKey, value) ? value : `[${value.length} chars]`;
     } else if (Array.isArray(value)) {
       sanitized[key] = `[${value.length} items]`;
     } else if (value !== null && typeof value === "object") {

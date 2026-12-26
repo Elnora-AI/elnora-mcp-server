@@ -28,7 +28,6 @@ export interface ElnoraConfig {
 /** Platform-validated API-key identity and granted scopes. */
 export interface ApiKeyValidationResult {
   userId: string;
-  organizationId?: string;
   scopes: string[];
 }
 
@@ -37,6 +36,15 @@ export interface ApiKeyValidationResult {
  * propagated may omit them; readers normalize that legacy shape to an empty scope list.
  */
 export type CachedApiKeyValidationResult = Omit<ApiKeyValidationResult, "scopes"> & { scopes?: unknown };
+
+/** The platform's last answer that the platform token behind an access token is valid. */
+export interface TokenValidation {
+  /** Epoch seconds */
+  checkedAt: number;
+  userId?: string;
+  /** The platform token's own scopes. Absent when the platform named none. */
+  scopes?: string[];
+}
 
 /** Stored authorization session for PKCE flow */
 export interface AuthorizationSession {

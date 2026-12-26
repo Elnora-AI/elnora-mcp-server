@@ -35,6 +35,18 @@ describe("withGuard", () => {
     expect(result.content[0].text).toContain("tasks:write");
   });
 
+  it("tells an API key holder what to do about a missing scope", async () => {
+    const guarded = withGuard("elnora_tasks_create", () => makeContext(["tasks:read"]), vi.fn());
+
+    const result = await guarded({ message: "start" });
+    expect(result.content[0].text).toBe(
+      "Error: Insufficient scope. This connection does not have tasks:write, messages:write. " +
+        "API key: create a key with that scope in the Elnora web app. " +
+        "Hosted (web) connectors are read-only: use an API key or a local client. " +
+        "Otherwise sign in again and allow it.",
+    );
+  });
+
   it("blocks unknown tools (deny-by-default)", async () => {
     const handler = vi.fn();
     const guarded = withGuard("nonexistent_tool", () => makeContext(["tasks:read"]), handler);
@@ -42,7 +54,29 @@ describe("withGuard", () => {
     const result = await guarded({});
     expect(handler).not.toHaveBeenCalled();
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain("Insufficient scope");
+    // Signing in again cannot help here.
+    expect(result.content[0].text).toBe("Error: Insufficient scope. Missing: tool_not_registered:nonexistent_tool.");
+  });
+
+  it.each(["elnora_files_content", "elnora_files_versionContent", "elnora_tasks_attachmentContent", "elnora_files_download"])(
+    "does not cut base64 of a content tool: %s",
+    async (toolName) => {
+      const text = JSON.stringify({ encoding: "base64", content: "A".repeat(150_000) });
+      const handler = vi.fn().mockResolvedValue({ content: [{ type: "text", text }] });
+      const guarded = withGuard(toolName, () => makeContext(["files:read", "tasks:read"]), handler);
+
+      expect((await guarded({})).content[0].text).toBe(text);
+    },
+  );
+
+  it("cuts a long answer of any other tool", async () => {
+    const text = JSON.stringify({ id: "t", log: "A".repeat(150_000) });
+    const handler = vi.fn().mockResolvedValue({ content: [{ type: "text", text }] });
+    const guarded = withGuard("elnora_tasks_get", () => makeContext(["tasks:read"]), handler);
+
+    const result = (await guarded({})).content[0].text;
+    expect(result.length).toBeLessThanOrEqual(100_000);
+    expect(JSON.parse(result)).toMatchObject({ id: "t", truncated: true });
   });
 
   it("allows tools with no scope requirements", async () => {

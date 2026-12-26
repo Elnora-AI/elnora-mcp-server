@@ -4,7 +4,8 @@ import { ElnoraOAuthProvider } from "../../src/auth/provider.js";
 import { InMemoryTokenStore } from "../../src/auth/in-memory-token-store.js";
 import { InMemoryClientsStore } from "../../src/auth/clients-store.js";
 import type { ElnoraConfig } from "../../src/types.js";
-import { startAuthorization, startConsentedAuthorization } from "./consent-test-utils.js";
+import { normalizeScopes, SUPPORTED_SCOPES } from "../../src/constants.js";
+import { PREVIOUS_SCOPES, startAuthorization, startConsentedAuthorization } from "./consent-test-utils.js";
 
 vi.mock("axios", () => ({
   default: {
@@ -60,6 +61,12 @@ describe("ElnoraOAuthProvider", () => {
       scopes: ["tasks:read"],
       ...overrides,
     };
+  }
+
+  /** The scopes an authorization request leads to, as stored for the consent page. */
+  async function sessionScopes(client: unknown, params: Record<string, unknown>) {
+    const flow = await startAuthorization(provider, client, authParams(params));
+    return (await tokenStore.getSession(flow.mcpCode))!.scopes;
   }
 
   describe("clientsStore", () => {
@@ -199,9 +206,9 @@ describe("ElnoraOAuthProvider", () => {
       const client = { client_id: "test-client", redirect_uris: [REDIRECT] };
       const res = { redirect: vi.fn() } as never;
 
-      await expect(provider.authorize(client as never, authParams({ scopes: ["tasks:read", "evil:scope"] }) as never, res)).rejects.toThrow(
-        "Unsupported scopes requested: evil:scope",
-      );
+      const attempt = provider.authorize(client as never, authParams({ scopes: ["tasks:read", "evil:scope"] }) as never, res);
+      await expect(attempt).rejects.toBeInstanceOf(InvalidScopeError);
+      await expect(attempt).rejects.toThrow("Unsupported scopes requested: evil:scope");
     });
 
     it("rejects a non-loopback redirect_uri at authorize when hosted clients are disabled", async () => {
@@ -217,17 +224,15 @@ describe("ElnoraOAuthProvider", () => {
       await expect(provider.authorize(client as never, params as never, res)).rejects.toThrow("must be a loopback address");
     });
 
-    it("rejects a requested scope outside the client's DCR-registered scope with invalid_scope", async () => {
+    it("allows a scope outside the registered list and shows it on the consent page", async () => {
       const client = {
         client_id: "scoped-client",
         redirect_uris: [REDIRECT],
         scope: "tasks:read files:read",
       };
-      const res = { redirect: vi.fn() } as never;
 
-      const attempt = provider.authorize(client as never, authParams({ scopes: ["tasks:read", "tasks:write"] }) as never, res);
-      await expect(attempt).rejects.toBeInstanceOf(InvalidScopeError);
-      await expect(attempt).rejects.toThrow("not registered for this client");
+      const flow = await startAuthorization(provider, client, authParams({ scopes: ["tasks:read", "tasks:write"] }));
+      expect(flow.html).toContain("tasks:write");
     });
 
     it("allows a requested scope inside the client's DCR-registered scope", async () => {
@@ -239,6 +244,48 @@ describe("ElnoraOAuthProvider", () => {
 
       const flow = await startAuthorization(provider, client, authParams({ scopes: ["files:read"] }));
       expect(flow.html).toContain("files:read");
+    });
+  });
+
+  describe("clients registered before this version", () => {
+    const client = { client_id: "older-client", redirect_uris: [REDIRECT], scope: PREVIOUS_SCOPES.join(" ") };
+
+    it("accepts a client registered with the previous scope list that asks for the current list", async () => {
+      expect(await sessionScopes(client, { scopes: [...SUPPORTED_SCOPES] })).toEqual([...SUPPORTED_SCOPES]);
+    });
+
+    it("ignores retired scope names", async () => {
+      expect(await sessionScopes(client, { scopes: PREVIOUS_SCOPES })).toEqual(normalizeScopes(PREVIOUS_SCOPES));
+    });
+
+    it("refuses only retired names with invalid_scope", async () => {
+      const attempt = provider.authorize(client as never, authParams({ scopes: ["projects:read", "api-keys:write"] }) as never, {} as never);
+      await expect(attempt).rejects.toBeInstanceOf(InvalidScopeError);
+      await expect(attempt).rejects.toThrow("At least one supported scope must be requested");
+    });
+
+    it("limits the default scopes to the registered ones, or uses all of them when none is registered", async () => {
+      expect(await sessionScopes({ ...client, scope: "tasks:read projects:read" }, { scopes: undefined })).toEqual(["tasks:read"]);
+      expect(await sessionScopes({ ...client, scope: "projects:read" }, { scopes: undefined })).toContain("tasks:write");
+    });
+  });
+
+  describe("default sign-in scopes", () => {
+    const client = { client_id: "unscoped-client", redirect_uris: [REDIRECT] };
+
+    it("omitting scope grants the default sign-in scopes", async () => {
+      const granted = await sessionScopes(client, { scopes: undefined });
+      expect(granted).toHaveLength(21);
+      expect(granted).toEqual(expect.arrayContaining(["tasks:write", "routines:read", "skills:read"]));
+      for (const scope of ["orgs:export", "orgs:write", "audit:read", "secrets:read", "api-keys:read", "account:write", "connections:write"]) {
+        expect(granted).not.toContain(scope);
+      }
+    });
+
+    it("a client that names orgs:export gets it on the consent page", async () => {
+      const flow = await startAuthorization(provider, client, authParams({ scopes: ["tasks:read", "orgs:export"] }));
+      expect(flow.html).toContain("orgs:export");
+      expect((await tokenStore.getSession(flow.mcpCode))!.scopes).toEqual(["tasks:read", "orgs:export"]);
     });
   });
 

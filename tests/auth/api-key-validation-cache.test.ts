@@ -42,8 +42,8 @@ describe("validateApiKey caching", () => {
     const first = await validateApiKey(testKey, config, store);
     const second = await validateApiKey(testKey, config, store);
 
-    expect(first).toEqual({ userId: "42", organizationId: "org-9", scopes: ["tasks:read", "files:read"] });
-    expect(second).toEqual({ userId: "42", organizationId: "org-9", scopes: ["tasks:read", "files:read"] });
+    expect(first).toEqual({ userId: "42", scopes: ["tasks:read", "files:read"] });
+    expect(second).toEqual({ userId: "42", scopes: ["tasks:read", "files:read"] });
     expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(1);
   });
 
@@ -99,21 +99,38 @@ describe("validateApiKey caching", () => {
     new Error("platform offline"),
     { response: { status: 503 } },
     { response: { status: 401 } },
-  ])("does not cache Platform request failures (%j)", async (failure) => {
+  ])("reports Platform request failures as unavailable, not as an invalid key, and does not cache them (%j)", async (failure) => {
     vi.mocked(axios.post).mockRejectedValueOnce(failure)
       .mockResolvedValueOnce({ data: { valid: true, userId: "42" } });
-    expect(await validateApiKey(testKey, config, store)).toBeNull();
+    await expect(validateApiKey(testKey, config, store)).rejects.toMatchObject({ reason: "platform_unavailable" });
     expect(await validateApiKey(testKey, config, store)).toEqual({ userId: "42", scopes: [] });
     expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    ["1", 1],
+    ["7", 7],
+    ["120", 120],
+    ["0", 5],
+    ["121", 5],
+    ["2.5", 5],
+    ["", 5],
+    ["Wed, 21 Oct 2026 07:28:00 GMT", 5],
+    [undefined, 5],
+  ])("passes on a short Retry-After of the platform and else says 5 seconds (%s)", async (header, expected) => {
+    vi.mocked(axios.post).mockRejectedValueOnce({ response: { status: 429, headers: { "retry-after": header } } });
+    await expect(validateApiKey(testKey, config, store)).rejects.toMatchObject({
+      reason: "platform_unavailable",
+      retryAfterSeconds: expected,
+    });
+  });
 
-  it("accepts snake_case organization_id and a scope array from the platform response", async () => {
+  it("accepts a scope array from the platform response", async () => {
     vi.mocked(axios.post).mockResolvedValueOnce({
       data: { valid: true, user_id: "7", organization_id: "org-7", scopes: ["tasks:read", "account:read"] },
     });
     const result = await validateApiKey(testKey, config, store);
-    expect(result).toEqual({ userId: "7", organizationId: "org-7", scopes: ["tasks:read", "account:read"] });
+    expect(result).toEqual({ userId: "7", scopes: ["tasks:read", "account:read"] });
   });
 
   it("normalizes a legacy cache entry without scopes to an empty, fail-closed scope list", async () => {
@@ -133,4 +150,66 @@ describe("validateApiKey caching", () => {
     expect(await validateApiKey(testKey, config, store)).toEqual({ userId: "42", scopes: [] });
   });
 
+});
+
+describe("validateApiKey calls at the same time", () => {
+  const otherKey = `elnora_live_${"b".repeat(32)}`;
+  const outcomeOf = (call: Promise<unknown>) => call.catch((err: { reason?: string }) => err.reason);
+  /** Counts like the store of the HTTP server. */
+  function counterFor(address: string, hits = 0) {
+    const store = {
+      increment: vi.fn(async () => ({ totalHits: ++hits, resetTime: undefined })),
+      decrement: vi.fn(async () => void hits--),
+    };
+    return { store, key: address };
+  }
+
+  let store: InMemoryTokenStore;
+  beforeEach(() => {
+    store = new InMemoryTokenStore();
+    vi.mocked(axios.post).mockReset();
+  });
+
+  it("40 calls with one valid key get one answer from one platform call", async () => {
+    vi.mocked(axios.post).mockResolvedValue({ data: { valid: true, userId: "42", scopes: "tasks:read" } });
+    const counter = counterFor("203.0.113.7");
+
+    const answers = await Promise.all(Array.from({ length: 40 }, () => outcomeOf(validateApiKey(testKey, config, store, counter))));
+
+    expect(answers).toEqual(Array(40).fill({ userId: "42", scopes: ["tasks:read"] }));
+    expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(1);
+    expect(counter.store.increment).toHaveBeenCalledTimes(1);
+  });
+
+  it("a failed check is shared, but not remembered", async () => {
+    vi.mocked(axios.post).mockRejectedValueOnce(new Error("platform offline"))
+      .mockResolvedValue({ data: { valid: true, userId: "42" } });
+
+    const answers = await Promise.all(Array.from({ length: 3 }, () => outcomeOf(validateApiKey(testKey, config, store))));
+
+    expect(answers).toEqual(Array(3).fill("platform_unavailable"));
+    expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(1);
+    expect(await validateApiKey(testKey, config, store)).toEqual({ userId: "42", scopes: [] });
+  });
+
+  it("two keys never share an answer", async () => {
+    vi.mocked(axios.post).mockImplementation(async (_url, body) => ({
+      data: (body as { token: string }).token === testKey ? { valid: true, userId: "42" } : { valid: false },
+    }));
+
+    const answers = await Promise.all([testKey, otherKey, testKey, otherKey].map((key) => validateApiKey(key, config, store)));
+
+    expect(answers).toEqual([{ userId: "42", scopes: [] }, null, { userId: "42", scopes: [] }, null]);
+    expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(2);
+  });
+
+  it("an address without checks left does not refuse the same key from another address", async () => {
+    vi.mocked(axios.post).mockResolvedValue({ data: { valid: true, userId: "42" } });
+
+    const answers = await Promise.all(
+      [counterFor("203.0.113.7", 20), counterFor("203.0.113.8")].map((counter) => outcomeOf(validateApiKey(testKey, config, store, counter))),
+    );
+
+    expect(answers).toEqual(["too_many_checks", { userId: "42", scopes: [] }]);
+  });
 });
