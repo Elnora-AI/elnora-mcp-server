@@ -22,10 +22,12 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
+  if (!REDIS_URL) return;
   // Clean up token keys without deleting the parallel client suite's keys.
+  // Delete one key per command so cleanup is safe against cluster-mode Redis/Valkey.
   const keys = (await cleanupRedis.keys(`${TEST_PREFIX}*`)).filter((key) => !key.startsWith(`${TEST_PREFIX}client:`));
-  if (keys.length > 0) {
-    await cleanupRedis.del(...keys);
+  for (const key of keys) {
+    await cleanupRedis.del(key);
   }
 });
 

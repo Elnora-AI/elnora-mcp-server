@@ -21,10 +21,11 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-  // Clean up test keys
+  if (!REDIS_URL) return;
+  // Delete one key per command so cleanup is safe against cluster-mode Redis/Valkey.
   const keys = await cleanupRedis.keys(`${TEST_PREFIX}*`);
-  if (keys.length > 0) {
-    await cleanupRedis.del(...keys);
+  for (const key of keys) {
+    await cleanupRedis.del(key);
   }
 });
 
