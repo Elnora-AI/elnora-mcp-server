@@ -38,8 +38,6 @@ export interface RequestContext {
 }
 
 export interface ServerOptions {
-  /** Whether the request came from an OAuth sign-in session (kept for backwards compatibility). */
-  signIn?: boolean;
   /** Explicit scopes override for dynamic tools/list filtering (defaults to getContext().scopes). */
   scopes?: string[];
   /** Set false only in unit tests that want every tool visible regardless of scopes. */
