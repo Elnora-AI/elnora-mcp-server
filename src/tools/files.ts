@@ -40,6 +40,31 @@ export function withContentType(item: BatchUploadItem, contentType: string): Bat
 export const INLINE_UPLOAD_LIMIT_ERROR =
   "Error: Inline uploads are limited to about 700 KB per call. For larger files use elnora_files_upload, PUT the bytes to its uploadUrl, then elnora_files_confirmUpload.";
 
+/**
+ * Initiate, PUT and confirm. A failed confirm comes back as `confirmError`, because the bytes are stored
+ * then: with the ids the caller can still use elnora_files_confirmUpload.
+ */
+export async function uploadBytes(
+  client: ElnoraApiClient,
+  { fileName, bytes, contentType, folderId, taskId }: { fileName: string; bytes: Buffer; contentType: string; folderId?: string; taskId?: string },
+): Promise<{ fileId: string; versionId: string; sizeBytes: number; sha256: string; confirmed?: unknown; confirmError?: unknown }> {
+  const init = await client.post<{ fileId: string; versionId: string; uploadUrl: string }>(
+    folderId ? `/folders/${folderId}/files/upload` : "/files/upload",
+    { fileName, contentType, fileSizeBytes: bytes.byteLength, folderId, taskId },
+  );
+  if (!init?.fileId || !init.versionId || !init.uploadUrl) {
+    throw new Error("Upload initiation returned an incomplete response (missing fileId, versionId, or uploadUrl).");
+  }
+  const { fileId, versionId } = init;
+  await client.putPresignedBytes(init.uploadUrl, bytes, contentType);
+  const upload = { fileId, versionId, sizeBytes: bytes.byteLength, sha256: createHash("sha256").update(bytes).digest("hex") };
+  try {
+    return { ...upload, confirmed: await client.post(`/files/${fileId}/upload/confirm`, undefined, { params: { versionId } }) };
+  } catch (confirmError) {
+    return { ...upload, confirmError };
+  }
+}
+
 const RUN_LANGUAGE_MAP: Record<string, string> = {
   python: "Python",
   py: "Python",
@@ -321,60 +346,19 @@ export function registerFileTools(
         };
       }
       const mime = contentType ?? guessMimeType(fileName);
-      try {
-        const client = getClient();
-        const initBody: Record<string, unknown> = {
-          fileName,
-          contentType: mime,
-          fileSizeBytes: bytes.byteLength,
-        };
-        if (folderId) initBody.folderId = folderId;
-        if (taskId) initBody.taskId = taskId;
-
-        const endpoint = folderId ? `/folders/${folderId}/files/upload` : "/files/upload";
-        const init = await client.post<{ fileId: string; versionId: string; uploadUrl: string }>(endpoint, initBody);
-        if (!init?.fileId || !init?.versionId || !init?.uploadUrl) {
-          return {
-            content: [{
-              type: "text" as const,
-              text: "Error: Upload initiation returned an incomplete response (missing fileId, versionId, or uploadUrl).",
-            }],
-            isError: true,
-          };
-        }
-        await client.putPresignedBytes(init.uploadUrl, bytes, mime);
-        let confirmed: unknown;
-        try {
-          confirmed = await client.post(`/files/${init.fileId}/upload/confirm`, undefined, { params: { versionId: init.versionId } });
-        } catch (error) {
-          // With the ids the caller can still confirm, unless the platform refused the file and deleted it.
-          return {
-            content: [{ type: "text" as const, text: JSON.stringify({
-              error: `${handleApiError(error).replace(/^Error:\s*/, "")} Try elnora_files_confirmUpload with these ids. If it says that the file was not found, upload again.`,
-              fileId: init.fileId,
-              versionId: init.versionId,
-            }) }],
-            isError: true,
-          };
-        }
-        const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const upload = await uploadBytes(getClient(), { fileName, bytes, contentType: mime, folderId, taskId });
+      const { fileId, versionId, sizeBytes, sha256, confirmed } = upload;
+      if ("confirmError" in upload) {
         return {
-          content: [{
-            type: "text" as const,
-            text: JSON.stringify({
-              fileId: init.fileId,
-              versionId: init.versionId,
-              fileName,
-              contentType: mime,
-              sizeBytes: bytes.byteLength,
-              sha256,
-              confirmed,
-            }),
-          }],
+          content: [{ type: "text" as const, text: JSON.stringify({
+            error: `${handleApiError(upload.confirmError).replace(/^Error:\s*/, "")} Try elnora_files_confirmUpload with these ids. If it says that the file was not found, upload again.`,
+            fileId,
+            versionId,
+          }) }],
+          isError: true,
         };
-      } catch (error) {
-        return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
+      return { content: [{ type: "text" as const, text: JSON.stringify({ fileId, versionId, fileName, contentType: mime, sizeBytes, sha256, confirmed }) }] };
     }),
   );
 

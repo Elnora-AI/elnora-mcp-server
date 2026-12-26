@@ -1,11 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ElnoraApiClient } from "../services/elnora-api-client.js";
 import { RequestContext } from "../server.js";
 import { handleApiError, isRateLimited } from "../services/error-handler.js";
 import { withGuard } from "./with-guard.js";
-import { decodeInlineContent, INLINE_UPLOAD_LIMIT_ERROR, MAX_INLINE_UPLOAD_BYTES } from "./files.js";
+import { decodeInlineContent, INLINE_UPLOAD_LIMIT_ERROR, MAX_INLINE_UPLOAD_BYTES, uploadBytes } from "./files.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../services/response-formatter.js";
 import { isHazardFilename, guessMimeType, extractExtension } from "../lib/formats.js";
 
@@ -157,35 +156,16 @@ export function registerBulkTools(
           if (bytes.byteLength === 0) {
             return { id: u.fileName, ok: false, error: "Uploaded file content cannot be empty" };
           }
-          const mime = u.contentType ?? guessMimeType(u.fileName);
-          const targetFolder = u.folderId ?? p.destinationFolderId;
           try {
-            const initBody: Record<string, unknown> = {
+            const { fileId, versionId, sizeBytes, sha256, ...confirm } = await uploadBytes(client, {
               fileName: u.fileName,
-              contentType: mime,
-              fileSizeBytes: bytes.byteLength,
-              ...(targetFolder ? { folderId: targetFolder } : {}),
-              ...(u.taskId ? { taskId: u.taskId } : {}),
-            };
-            const endpoint = targetFolder ? `/folders/${targetFolder}/files/upload` : "/files/upload";
-            const init = await client.post<{ fileId: string; versionId: string; uploadUrl: string }>(endpoint, initBody);
-            await client.putPresignedBytes(init.uploadUrl, bytes, mime);
-            try {
-              await client.post(`/files/${init.fileId}/upload/confirm`, undefined, { params: { versionId: init.versionId } });
-            } catch (err) {
-              // The bytes are stored. With the ids the caller can still use elnora_files_confirmUpload.
-              return { ...fail(u.fileName, err), fileId: init.fileId, versionId: init.versionId };
-            }
-            return {
-              id: u.fileName,
-              ok: true,
-              data: {
-                fileId: init.fileId,
-                versionId: init.versionId,
-                sizeBytes: bytes.byteLength,
-                sha256: createHash("sha256").update(bytes).digest("hex"),
-              },
-            };
+              bytes,
+              contentType: u.contentType ?? guessMimeType(u.fileName),
+              folderId: u.folderId ?? p.destinationFolderId,
+              taskId: u.taskId,
+            });
+            if ("confirmError" in confirm) return { ...fail(u.fileName, confirm.confirmError), fileId, versionId };
+            return { id: u.fileName, ok: true, data: { fileId, versionId, sizeBytes, sha256 } };
           } catch (err) {
             return fail(u.fileName, err);
           }
