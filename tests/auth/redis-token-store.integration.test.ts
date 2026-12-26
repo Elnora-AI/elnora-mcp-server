@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import { Redis } from "ioredis";
-import { RedisTokenStore } from "../../src/auth/redis-token-store.js";
+import { RedisTokenStore, type RedisClientLike } from "../../src/auth/redis-token-store.js";
 import type { AuthorizationSession, TokenRecord } from "../../src/types.js";
 
 const REDIS_URL = process.env.REDIS_URL;
@@ -184,6 +184,126 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
       expect(rotated).toBe(false);
       expect(await store.getTokenRecord(newRecord.accessToken)).toBeUndefined();
       expect(await store.getRefreshIndex(newRecord.refreshToken)).toBeUndefined();
+    });
+
+    it("restores refresh:{old} with preserved TTL on write failure using real Redis Lua", async () => {
+      const grantId = "grant-family-rollback";
+      const oldRecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "rb-old-acc", refreshToken: "rb-old-ref" };
+      const failRecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "rb-fail-acc", refreshToken: "rb-fail-ref" };
+      const retryRecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "rb-retry-acc", refreshToken: "rb-retry-ref" };
+
+      await store.setTokenRecord(oldRecord.accessToken, oldRecord, 3600);
+      await store.setRefreshIndex(oldRecord.refreshToken, oldRecord.accessToken, 3600);
+
+      // Wrap live Redis client to fail once on writing refresh:{new} while executing all real Lua scripts on Redis.
+      let failedOnce = false;
+      const faultingClient: RedisClientLike = {
+        get: (k) => cleanupRedis.get(k),
+        set: ((k: string, v: string | Buffer | number, ...rest: unknown[]) => {
+          if (!failedOnce && k === `${TEST_PREFIX}refresh:${failRecord.refreshToken}`) {
+            failedOnce = true;
+            return Promise.reject(new Error("Simulated transient Redis write error"));
+          }
+          return (cleanupRedis.set as (...a: unknown[]) => Promise<"OK" | null>)(k, v, ...rest);
+        }) as RedisClientLike["set"],
+        del: ((...keys: string[]) => cleanupRedis.del(...keys)) as RedisClientLike["del"],
+        exists: ((...keys: string[]) => cleanupRedis.exists(...keys)) as RedisClientLike["exists"],
+        call: ((cmd: string, ...args: unknown[]) => cleanupRedis.call(cmd, ...(args as string[]))) as RedisClientLike["call"],
+        ping: () => cleanupRedis.ping(),
+        quit: () => Promise.resolve("OK" as const),
+      };
+      const faultingStore = new RedisTokenStore(faultingClient);
+
+      await expect(
+        faultingStore.rotateGrantAtomically(oldRecord.accessToken, oldRecord.refreshToken, grantId, failRecord, 3600),
+      ).rejects.toThrow("Simulated transient Redis write error");
+
+      // Real RESTORE_REFRESH_INDEX_LUA restored refresh:{old} back to oldAccessToken and preserved TTL.
+      expect(await cleanupRedis.get(`${TEST_PREFIX}refresh:${oldRecord.refreshToken}`)).toBe(oldRecord.accessToken);
+      const remainingPttl = await cleanupRedis.pttl(`${TEST_PREFIX}refresh:${oldRecord.refreshToken}`);
+      expect(remainingPttl).toBeGreaterThan(3_000_000);
+      expect(await store.getTokenRecord(failRecord.accessToken)).toBeUndefined();
+
+      // Retry succeeds cleanly.
+      expect(
+        await store.rotateGrantAtomically(oldRecord.accessToken, oldRecord.refreshToken, grantId, retryRecord, 3600),
+      ).toBe(true);
+      expect(await store.getTokenRecord(retryRecord.accessToken)).toEqual(retryRecord);
+      expect(await store.getRefreshIndex(retryRecord.refreshToken)).toBe(retryRecord.accessToken);
+      expect(await store.getRefreshIndex(oldRecord.refreshToken)).toBeUndefined();
+      expect(await store.getTokenRecord(oldRecord.accessToken)).toBeUndefined();
+    });
+
+    it("handles active/expired pending claims and pending-state revocation cleanly on real Redis", async () => {
+      // 1. Active vs expired pending claim without successor -> reject before expiry, reclaim after expiry.
+      const grantId = "grant-family-pending";
+      const oldRecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "pend-old-acc", refreshToken: "pend-old-ref" };
+      const retryRecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "pend-new-acc", refreshToken: "pend-new-ref" };
+      await store.setTokenRecord(oldRecord.accessToken, oldRecord, 3600);
+      await cleanupRedis.set(
+        `${TEST_PREFIX}refresh:${oldRecord.refreshToken}`,
+        JSON.stringify({
+          pending: true,
+          claimId: "active-claim-1",
+          oldAccessToken: oldRecord.accessToken,
+          newAccessToken: "unwritten-acc",
+          leaseUntil: Date.now() + 15_000,
+        }),
+        "EX",
+        3600,
+      );
+
+      expect(await store.getRefreshIndex(oldRecord.refreshToken)).toBeUndefined();
+      expect(
+        await store.rotateGrantAtomically(oldRecord.accessToken, oldRecord.refreshToken, grantId, retryRecord, 3600),
+      ).toBe(false);
+
+      // Expire the lease and verify real CLAIM_REFRESH_INDEX_LUA reclaims it cleanly.
+      await cleanupRedis.set(
+        `${TEST_PREFIX}refresh:${oldRecord.refreshToken}`,
+        JSON.stringify({
+          pending: true,
+          claimId: "expired-claim-1",
+          oldAccessToken: oldRecord.accessToken,
+          newAccessToken: "unwritten-acc",
+          leaseUntil: Date.now() - 1000,
+        }),
+        "EX",
+        3600,
+      );
+      expect(await store.getRefreshIndex(oldRecord.refreshToken)).toBe(oldRecord.accessToken);
+      expect(
+        await store.rotateGrantAtomically(oldRecord.accessToken, oldRecord.refreshToken, grantId, retryRecord, 3600),
+      ).toBe(true);
+      expect(await store.getTokenRecord(retryRecord.accessToken)).toEqual(retryRecord);
+      expect(await store.getRefreshIndex(oldRecord.refreshToken)).toBeUndefined();
+
+      // 2. Pending claim revocation tombstones grantId and purges both old and new tokens.
+      const revGrantId = "grant-family-pending-rev";
+      const revOld: TokenRecord = { ...mockTokenRecord, grantId: revGrantId, accessToken: "prev-old-acc", refreshToken: "prev-old-ref" };
+      const revNew: TokenRecord = { ...mockTokenRecord, grantId: revGrantId, accessToken: "prev-new-acc", refreshToken: "prev-new-ref" };
+      await store.setTokenRecord(revOld.accessToken, revOld, 3600);
+      await store.setTokenRecord(revNew.accessToken, revNew, 3600);
+      await store.setRefreshIndex(revNew.refreshToken, revNew.accessToken, 3600);
+      await cleanupRedis.set(
+        `${TEST_PREFIX}refresh:${revOld.refreshToken}`,
+        JSON.stringify({
+          pending: true,
+          claimId: "pending-rev-claim",
+          oldAccessToken: revOld.accessToken,
+          newAccessToken: revNew.accessToken,
+          leaseUntil: Date.now() + 15_000,
+        }),
+        "EX",
+        3600,
+      );
+
+      expect(await store.revokeTokenAtomically(revOld.refreshToken, revOld.clientId, 3600)).toBe("refresh");
+      expect(await store.isGrantRevoked(revGrantId)).toBe(true);
+      expect(await store.getTokenRecord(revOld.accessToken)).toBeUndefined();
+      expect(await store.getTokenRecord(revNew.accessToken)).toBeUndefined();
+      expect(await store.getRefreshIndex(revNew.refreshToken)).toBeUndefined();
+      expect(await cleanupRedis.get(`${TEST_PREFIX}refresh:${revOld.refreshToken}`)).toBeNull();
     });
   });
 

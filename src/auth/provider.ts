@@ -580,10 +580,14 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     );
 
     if (!updated || !(await this.grantStillCurrent(accessTokenKey, refreshToken, grantId))) {
-      await Promise.allSettled([
-        this.store.deleteTokenRecord(accessTokenKey),
-        this.store.deleteValidationCache(accessTokenKey),
-      ]);
+      // Only delete the old access record if the grant was actually revoked — never delete it out
+      // from under a concurrent in-flight or crashed-and-recoverable refresh rotation.
+      if (await this.store.isGrantRevoked(grantId)) {
+        await Promise.allSettled([
+          this.store.deleteTokenRecord(accessTokenKey),
+          this.store.deleteValidationCache(accessTokenKey),
+        ]);
+      }
       logAuthEvent("refresh_token_rejected", client.client_id, { reason: "revoked_during_platform_refresh" });
       throw new InvalidGrantError("Refresh token is no longer valid");
     }
@@ -613,10 +617,14 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       REFRESH_TOKEN_TTL_SECONDS,
     );
     if (!rotated) {
-      await Promise.allSettled([
-        this.store.deleteTokenRecord(accessTokenKey),
-        this.store.deleteValidationCache(accessTokenKey),
-      ]);
+      // Only delete the old access record if the grant was actually revoked — never delete it out
+      // from under a concurrent in-flight or crashed-and-recoverable refresh rotation.
+      if (await this.store.isGrantRevoked(grantId)) {
+        await Promise.allSettled([
+          this.store.deleteTokenRecord(accessTokenKey),
+          this.store.deleteValidationCache(accessTokenKey),
+        ]);
+      }
       logAuthEvent("refresh_token_rejected", client.client_id, { reason: "revoked_during_refresh_handoff" });
       throw new InvalidGrantError("Refresh token is no longer valid");
     }
@@ -882,10 +890,12 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
       if (renewal.kind === "renewed") {
         // Ensure revocation did not win the race while platform refresh was in flight.
         if (record.refreshToken && !(await this.grantStillCurrent(token, record.refreshToken, grantId))) {
-          await Promise.allSettled([
-            this.store.deleteTokenRecord(token),
-            this.store.deleteValidationCache(token),
-          ]);
+          if (await this.store.isGrantRevoked(grantId)) {
+            await Promise.allSettled([
+              this.store.deleteTokenRecord(token),
+              this.store.deleteValidationCache(token),
+            ]);
+          }
           logAuthEvent("platform_token_refresh_discarded_revoked", record.clientId);
           throw new InvalidTokenError("Access token has been revoked");
         }
@@ -901,10 +911,12 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
         };
         const persisted = await this.store.updateTokenRecordIfExists(token, updatedRecord, REFRESH_TOKEN_TTL_SECONDS);
         if (!persisted || (record.refreshToken && !(await this.grantStillCurrent(token, record.refreshToken, grantId)))) {
-          await Promise.allSettled([
-            this.store.deleteTokenRecord(token),
-            this.store.deleteValidationCache(token),
-          ]);
+          if (await this.store.isGrantRevoked(grantId)) {
+            await Promise.allSettled([
+              this.store.deleteTokenRecord(token),
+              this.store.deleteValidationCache(token),
+            ]);
+          }
           logAuthEvent("platform_token_refresh_discarded_revoked", record.clientId);
           throw new InvalidTokenError("Access token has been revoked");
         }

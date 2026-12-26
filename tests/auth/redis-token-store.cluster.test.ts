@@ -131,6 +131,13 @@ class ClusterEnforcingRedisMock implements RedisClientLike {
     return this.getEntry(key)?.value;
   }
 
+  rawPttl(key: string): number {
+    const entry = this.getEntry(key);
+    if (!entry) return -2;
+    if (entry.expiresAtMs === undefined) return -1;
+    return Math.max(0, entry.expiresAtMs - Date.now());
+  }
+
   async get(key: string): Promise<string | null> {
     const event: CommandEvent = { command: "GET", keys: [key], args: [key] };
     this.commandHistory.push(event);
@@ -238,7 +245,7 @@ class ClusterEnforcingRedisMock implements RedisClientLike {
     let result: unknown;
     const key = keys[0];
 
-    if (script.includes("cjson.decode(current)") && script.includes("TTL")) {
+    if (script.includes("session[k] = v") && script.includes("TTL")) {
       // UPDATE_SESSION_LUA
       const entry = this.getEntry(key);
       if (!entry) {
@@ -260,10 +267,85 @@ class ClusterEnforcingRedisMock implements RedisClientLike {
       } else {
         result = 0;
       }
-    } else if (script.includes("GET") && script.includes("DEL")) {
+    } else if (script.includes("parsed.leaseUntil")) {
       // CLAIM_REFRESH_INDEX_LUA
       const entry = this.getEntry(key);
-      if (entry && entry.value === argv[0]) {
+      if (!entry) {
+        result = 0;
+      } else {
+        let canClaim = false;
+        if (entry.value === argv[0]) {
+          canClaim = true;
+        } else if (argv[2] && argv[2] !== "") {
+          const nowMs = Number(argv[3]);
+          try {
+            const parsed = JSON.parse(entry.value) as Record<string, unknown>;
+            if (
+              Number.isFinite(nowMs) &&
+              parsed &&
+              typeof parsed === "object" &&
+              parsed.pending === true &&
+              parsed.oldAccessToken === argv[0] &&
+              parsed.claimId === argv[2] &&
+              typeof parsed.leaseUntil === "number" &&
+              nowMs >= parsed.leaseUntil
+            ) {
+              canClaim = true;
+            }
+          } catch {
+            canClaim = false;
+          }
+        }
+        if (!canClaim) {
+          result = 0;
+        } else if (entry.expiresAtMs === undefined) {
+          this.data.set(key, { value: argv[1] });
+          result = 1;
+        } else if (entry.expiresAtMs - Date.now() > 0) {
+          this.data.set(key, { value: argv[1], expiresAtMs: entry.expiresAtMs });
+          result = 1;
+        } else {
+          this.data.delete(key);
+          result = 0;
+        }
+      }
+    } else if (script.includes("parsed.claimId") && script.includes("PTTL")) {
+      // RESTORE_REFRESH_INDEX_LUA
+      const entry = this.getEntry(key);
+      let matched = false;
+      if (entry) {
+        try {
+          const parsed = JSON.parse(entry.value) as Record<string, unknown>;
+          matched = Boolean(parsed && typeof parsed === "object" && parsed.pending === true && parsed.claimId === argv[0]);
+        } catch {
+          matched = false;
+        }
+      }
+      if (!entry || !matched) {
+        result = 0;
+      } else if (entry.expiresAtMs === undefined) {
+        this.data.set(key, { value: argv[1] });
+        result = 1;
+      } else if (entry.expiresAtMs - Date.now() > 0) {
+        this.data.set(key, { value: argv[1], expiresAtMs: entry.expiresAtMs });
+        result = 1;
+      } else {
+        this.data.delete(key);
+        result = 0;
+      }
+    } else if (script.includes("parsed.claimId") && script.includes("DEL")) {
+      // FINALIZE_REFRESH_CLAIM_LUA
+      const entry = this.getEntry(key);
+      let matched = false;
+      if (entry) {
+        try {
+          const parsed = JSON.parse(entry.value) as Record<string, unknown>;
+          matched = Boolean(parsed && typeof parsed === "object" && parsed.pending === true && parsed.claimId === argv[0]);
+        } catch {
+          matched = false;
+        }
+      }
+      if (entry && matched) {
         this.data.delete(key);
         result = 1;
       } else {
@@ -730,6 +812,385 @@ describe("RedisTokenStore — cluster-mode CROSSSLOT safety & concurrency races"
       await expect(provider.verifyAccessToken(tokens.access_token)).rejects.toThrow("Access token has been revoked");
       expect(await store.getTokenRecord(tokens.access_token)).toBeUndefined();
       expect(await provider.getPlatformToken(tokens.access_token)).toBeUndefined();
+    });
+
+    it("recovers cleanly when storing refresh:{new} fails mid-rotation and the client retries", async () => {
+      const provider = new ElnoraOAuthProvider(config, store, new InMemoryClientsStore());
+      const { client, tokens } = await issueTokens(provider);
+
+      vi.mocked(axios.post).mockResolvedValueOnce(platformRenewal);
+      redis.onBefore(
+        (e) =>
+          e.command === "SET" &&
+          e.keys[0].startsWith("elnora:mcp:refresh:") &&
+          e.keys[0] !== `elnora:mcp:refresh:${tokens.refresh_token}`,
+        () => {
+          throw new Error("Simulated Redis write failure");
+        },
+        true,
+      );
+
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow(
+        "Simulated Redis write failure",
+      );
+
+      // Grant must NOT be stranded: refresh index was restored and old access record carries renewed platform tokens.
+      expect(await store.getRefreshIndex(tokens.refresh_token!)).toBe(tokens.access_token);
+      expect((await store.getTokenRecord(tokens.access_token))?.platformRefreshToken).toBe("platform-refresh-new");
+
+      vi.mocked(axios.post).mockResolvedValueOnce({
+        data: { access_token: "platform-token-retry", refresh_token: "platform-refresh-retry", expires_in: 3600 },
+      });
+      const retried = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+      expect(retried.access_token).not.toBe(tokens.access_token);
+      expect(await provider.getPlatformToken(retried.access_token)).toBe("platform-token-retry");
+
+      for (const ev of redis.evalHistory) {
+        expect(ev.numKeys).toBe(1);
+      }
+    });
+
+    it("recovers via ElnoraOAuthProvider after a crashed worker leaves an expired pending claim without writing token:new", async () => {
+      const provider = new ElnoraOAuthProvider(config, store, new InMemoryClientsStore());
+      const { client, tokens } = await issueTokens(provider);
+      const record = (await store.getTokenRecord(tokens.access_token))!;
+      const now = Date.now();
+
+      // Simulate a worker crash after claiming refresh:{old} but before writing token:{new}.
+      await redis.set(
+        `elnora:mcp:refresh:${tokens.refresh_token}`,
+        JSON.stringify({
+          pending: true,
+          claimId: "crashed-claim-1",
+          oldAccessToken: tokens.access_token,
+          newAccessToken: "never-written-access",
+          newRefreshToken: "never-written-refresh",
+          grantId: record.grantId,
+          clientId: client.client_id,
+          leaseUntil: now + 15_000,
+        }),
+        "EX",
+        3600,
+      );
+
+      // Before lease expiry: concurrent refresh is rejected without destroying token:{old}.
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(
+        InvalidGrantError,
+      );
+      expect(await store.getTokenRecord(tokens.access_token)).toBeDefined();
+
+      // After lease expiry: retry reclaims the expired pending claim and succeeds cleanly.
+      const nowSpy = vi.spyOn(Date, "now").mockReturnValue(now + 15_001);
+      try {
+        vi.mocked(axios.post).mockResolvedValueOnce(platformRenewal);
+        const recovered = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+        expect(recovered.access_token).not.toBe(tokens.access_token);
+        expect(await provider.getPlatformToken(recovered.access_token)).toBe("platform-token-new");
+        expect(await store.getRefreshIndex(tokens.refresh_token!)).toBeUndefined();
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+  });
+
+  describe("interrupted refresh rotation recovery & leased pending claims", () => {
+    it("restores refresh:{old} with preserved TTL when writing token:{new} fails, so a subsequent refresh succeeds", async () => {
+      const r1 = makeRecord({ grantId: "g-fail-tok", accessToken: "acc-1", refreshToken: "ref-1" });
+      const r2 = makeRecord({ grantId: "g-fail-tok", accessToken: "acc-2", refreshToken: "ref-2" });
+      const r3 = makeRecord({ grantId: "g-fail-tok", accessToken: "acc-3", refreshToken: "ref-3" });
+      await store.setTokenRecord(r1.accessToken, r1, 3600);
+      await store.setRefreshIndex(r1.refreshToken, r1.accessToken, 3600);
+
+      redis.onBefore(
+        (e) => e.command === "SET" && e.keys[0] === "elnora:mcp:token:acc-2",
+        () => {
+          throw new Error("Simulated token write failure");
+        },
+        true,
+      );
+
+      await expect(
+        store.rotateGrantAtomically(r1.accessToken, r1.refreshToken, "g-fail-tok", r2, 3600),
+      ).rejects.toThrow("Simulated token write failure");
+
+      // Old refresh index was atomically restored to plain oldAccessToken with remaining TTL preserved.
+      expect(redis.rawGet("elnora:mcp:refresh:ref-1")).toBe("acc-1");
+      expect(redis.rawPttl("elnora:mcp:refresh:ref-1")).toBeGreaterThan(3_000_000);
+      expect(await store.getRefreshIndex(r1.refreshToken)).toBe(r1.accessToken);
+      expect(await store.getTokenRecord(r1.accessToken)).toEqual(r1);
+      expect(await store.getTokenRecord(r2.accessToken)).toBeUndefined();
+      expect(await store.getRefreshIndex(r2.refreshToken)).toBeUndefined();
+
+      // Subsequent retry rotates cleanly.
+      expect(await store.rotateGrantAtomically(r1.accessToken, r1.refreshToken, "g-fail-tok", r3, 3600)).toBe(true);
+      expect(await store.getTokenRecord(r3.accessToken)).toEqual(r3);
+      expect(await store.getRefreshIndex(r3.refreshToken)).toBe(r3.accessToken);
+      expect(await store.getRefreshIndex(r1.refreshToken)).toBeUndefined();
+      expect(await store.getTokenRecord(r1.accessToken)).toBeUndefined();
+
+      for (const ev of redis.evalHistory) {
+        expect(ev.numKeys).toBe(1);
+      }
+    });
+
+    it("cleans up partial token:{new} and restores refresh:{old} when writing refresh:{new} fails", async () => {
+      const r1 = makeRecord({ grantId: "g-fail-ref", accessToken: "acc-1", refreshToken: "ref-1" });
+      const r2 = makeRecord({ grantId: "g-fail-ref", accessToken: "acc-2", refreshToken: "ref-2" });
+      const r3 = makeRecord({ grantId: "g-fail-ref", accessToken: "acc-3", refreshToken: "ref-3" });
+      await store.setTokenRecord(r1.accessToken, r1, 3600);
+      await store.setRefreshIndex(r1.refreshToken, r1.accessToken, 3600);
+
+      redis.onBefore(
+        (e) => e.command === "SET" && e.keys[0] === "elnora:mcp:refresh:ref-2",
+        () => {
+          throw new Error("Simulated refresh index write failure");
+        },
+        true,
+      );
+
+      await expect(
+        store.rotateGrantAtomically(r1.accessToken, r1.refreshToken, "g-fail-ref", r2, 3600),
+      ).rejects.toThrow("Simulated refresh index write failure");
+
+      // Partial token:acc-2 was removed and refresh:ref-1 was restored to plain acc-1.
+      expect(await store.getTokenRecord(r2.accessToken)).toBeUndefined();
+      expect(await store.getRefreshIndex(r2.refreshToken)).toBeUndefined();
+      expect(redis.rawGet("elnora:mcp:refresh:ref-1")).toBe("acc-1");
+      expect(redis.rawPttl("elnora:mcp:refresh:ref-1")).toBeGreaterThan(3_000_000);
+      expect(await store.getTokenRecord(r1.accessToken)).toEqual(r1);
+
+      // Subsequent retry succeeds cleanly.
+      expect(await store.rotateGrantAtomically(r1.accessToken, r1.refreshToken, "g-fail-ref", r3, 3600)).toBe(true);
+      expect(await store.getTokenRecord(r3.accessToken)).toEqual(r3);
+      expect(await store.getRefreshIndex(r3.refreshToken)).toBe(r3.accessToken);
+      expect(await store.getRefreshIndex(r1.refreshToken)).toBeUndefined();
+      expect(await store.getTokenRecord(r1.accessToken)).toBeUndefined();
+
+      for (const ev of redis.evalHistory) {
+        expect(ev.numKeys).toBe(1);
+      }
+    });
+
+    it("rejects concurrent refreshes while a pending claim lease is active, then recovers after lease expiry with strictly one winner", async () => {
+      const baseNow = Date.now();
+      let currentNow = baseNow;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+
+      try {
+        const r1 = makeRecord({ grantId: "g-crash", accessToken: "acc-1", refreshToken: "ref-1" });
+        const rCrashed = makeRecord({ grantId: "g-crash", accessToken: "acc-crashed", refreshToken: "ref-crashed" });
+        const rBeforeExpiry = makeRecord({ grantId: "g-crash", accessToken: "acc-early", refreshToken: "ref-early" });
+        const rRetryA = makeRecord({ grantId: "g-crash", accessToken: "acc-retry-a", refreshToken: "ref-retry-a" });
+        const rRetryB = makeRecord({ grantId: "g-crash", accessToken: "acc-retry-b", refreshToken: "ref-retry-b" });
+        await store.setTokenRecord(r1.accessToken, r1, 86400);
+        await store.setRefreshIndex(r1.refreshToken, r1.accessToken, 86400);
+
+        // Stall worker 1 right after CLAIM_REFRESH_INDEX_LUA (before writing token:{new}) to simulate a mid-rotation crash/hang.
+        let releaseStalledWorker!: () => void;
+        const workerStalled = new Promise<void>((resolve) => {
+          redis.onBefore(
+            (e) => e.command === "SET" && e.keys[0] === "elnora:mcp:token:acc-crashed",
+            async () => {
+              resolve();
+              await new Promise<void>((r) => {
+                releaseStalledWorker = r;
+              });
+            },
+            true,
+          );
+        });
+
+        const stalledPromise = store.rotateGrantAtomically(r1.accessToken, r1.refreshToken, "g-crash", rCrashed, 86400);
+        await workerStalled;
+
+        // Verify refresh:{old} holds a leased pending claim JSON and preserves remaining TTL.
+        const rawPending = redis.rawGet("elnora:mcp:refresh:ref-1");
+        expect(rawPending).toBeDefined();
+        const parsedPending = JSON.parse(rawPending!) as Record<string, unknown>;
+        expect(parsedPending.pending).toBe(true);
+        expect(parsedPending.oldAccessToken).toBe("acc-1");
+        expect(parsedPending.newAccessToken).toBe("acc-crashed");
+        expect(parsedPending.leaseUntil).toBe(baseNow + 15_000);
+        expect(redis.rawPttl("elnora:mcp:refresh:ref-1")).toBeGreaterThan(80_000_000);
+
+        // BEFORE lease expiry: concurrent refresh is rejected and never mints a second successor.
+        currentNow = baseNow + 10_000;
+        expect(await store.getRefreshIndex(r1.refreshToken)).toBeUndefined();
+        expect(
+          await store.rotateGrantAtomically(r1.accessToken, r1.refreshToken, "g-crash", rBeforeExpiry, 86400),
+        ).toBe(false);
+        expect(await store.getTokenRecord(rBeforeExpiry.accessToken)).toBeUndefined();
+        expect(await store.getRefreshIndex(rBeforeExpiry.refreshToken)).toBeUndefined();
+
+        // AFTER lease expiry: grant is recoverable, and two racing retries still yield strictly one winner.
+        currentNow = baseNow + 15_001;
+        expect(await store.getRefreshIndex(r1.refreshToken)).toBe("acc-1");
+        const [resA, resB] = await Promise.all([
+          store.rotateGrantAtomically(r1.accessToken, r1.refreshToken, "g-crash", rRetryA, 86400),
+          store.rotateGrantAtomically(r1.accessToken, r1.refreshToken, "g-crash", rRetryB, 86400),
+        ]);
+        expect([resA, resB].filter(Boolean)).toHaveLength(1);
+        const winner = resA ? rRetryA : rRetryB;
+        const loser = resA ? rRetryB : rRetryA;
+
+        expect(await store.getTokenRecord(winner.accessToken)).toEqual(winner);
+        expect(await store.getRefreshIndex(winner.refreshToken)).toBe(winner.accessToken);
+        expect(await store.getTokenRecord(loser.accessToken)).toBeUndefined();
+        expect(await store.getRefreshIndex(loser.refreshToken)).toBeUndefined();
+        expect(redis.rawHas("elnora:mcp:refresh:ref-1")).toBe(false);
+        expect(await store.getTokenRecord(r1.accessToken)).toBeUndefined();
+
+        // Even if the stalled worker wakes up late after its lease was reclaimed, its CAS finalize fails
+        // and it purges its own replacement tokens so two successors never coexist.
+        releaseStalledWorker();
+        expect(await stalledPromise).toBe(false);
+        expect(await store.getTokenRecord(rCrashed.accessToken)).toBeUndefined();
+        expect(await store.getRefreshIndex(rCrashed.refreshToken)).toBeUndefined();
+        expect(await store.getTokenRecord(winner.accessToken)).toEqual(winner);
+        expect(await store.getRefreshIndex(winner.refreshToken)).toBe(winner.accessToken);
+
+        for (const ev of redis.evalHistory) {
+          expect(ev.numKeys).toBe(1);
+        }
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it("refuses to mint a second successor after lease expiry when crashed worker already wrote token:{new} and cleans up if complete", async () => {
+      const r1 = makeRecord({ grantId: "g-post-tok", accessToken: "acc-1", refreshToken: "ref-1" });
+      const rWritten = makeRecord({ grantId: "g-post-tok", accessToken: "acc-written", refreshToken: "ref-written" });
+      const rDuplicate = makeRecord({ grantId: "g-post-tok", accessToken: "acc-dup", refreshToken: "ref-dup" });
+      await store.setTokenRecord(r1.accessToken, r1, 86400);
+      await store.setTokenRecord(rWritten.accessToken, rWritten, 86400);
+      await store.setRefreshIndex(rWritten.refreshToken, rWritten.accessToken, 86400);
+
+      // Simulate worker crash after writing both token:{new} and refresh:{new}, before deleting refresh:{old}.
+      await redis.set(
+        `elnora:mcp:refresh:${r1.refreshToken}`,
+        JSON.stringify({
+          pending: true,
+          claimId: "claim-written-complete",
+          oldAccessToken: r1.accessToken,
+          newAccessToken: rWritten.accessToken,
+          leaseUntil: Date.now() - 1000,
+        }),
+        "EX",
+        86400,
+      );
+
+      expect(await store.rotateGrantAtomically(r1.accessToken, r1.refreshToken, "g-post-tok", rDuplicate, 86400)).toBe(
+        false,
+      );
+      expect(await store.getTokenRecord(rDuplicate.accessToken)).toBeUndefined();
+      expect(await store.getRefreshIndex(rDuplicate.refreshToken)).toBeUndefined();
+
+      // Completed stale claim and old access token were cleaned up; written successor remains intact.
+      expect(redis.rawHas(`elnora:mcp:refresh:${r1.refreshToken}`)).toBe(false);
+      expect(await store.getTokenRecord(r1.accessToken)).toBeUndefined();
+      expect(await store.getTokenRecord(rWritten.accessToken)).toEqual(rWritten);
+      expect(await store.getRefreshIndex(rWritten.refreshToken)).toBe(rWritten.accessToken);
+
+      // Partial crash case: ONLY token:{new} exists (no refresh:{new}) — still must NOT mint a second successor.
+      const rPart1 = makeRecord({ grantId: "g-post-partial", accessToken: "acc-p1", refreshToken: "ref-p1" });
+      const rPartWritten = makeRecord({ grantId: "g-post-partial", accessToken: "acc-p2", refreshToken: "ref-p2" });
+      const rPartDup = makeRecord({ grantId: "g-post-partial", accessToken: "acc-p3", refreshToken: "ref-p3" });
+      await store.setTokenRecord(rPart1.accessToken, rPart1, 86400);
+      await store.setTokenRecord(rPartWritten.accessToken, rPartWritten, 86400);
+      await redis.set(
+        `elnora:mcp:refresh:${rPart1.refreshToken}`,
+        JSON.stringify({
+          pending: true,
+          claimId: "claim-written-partial",
+          oldAccessToken: rPart1.accessToken,
+          newAccessToken: rPartWritten.accessToken,
+          leaseUntil: Date.now() - 1000,
+        }),
+        "EX",
+        86400,
+      );
+
+      expect(await store.getRefreshIndex(rPart1.refreshToken)).toBeUndefined();
+      expect(
+        await store.rotateGrantAtomically(rPart1.accessToken, rPart1.refreshToken, "g-post-partial", rPartDup, 86400),
+      ).toBe(false);
+      expect(await store.getTokenRecord(rPartDup.accessToken)).toBeUndefined();
+      expect(await store.getRefreshIndex(rPartDup.refreshToken)).toBeUndefined();
+
+      for (const ev of redis.evalHistory) {
+        expect(ev.numKeys).toBe(1);
+      }
+    });
+
+    it("tombstones grant and purges both old and new tokens when revoking while refresh:{old} is in pending state", async () => {
+      const r1 = makeRecord({ grantId: "g-rev-pend", accessToken: "acc-1", refreshToken: "ref-1" });
+      const r2 = makeRecord({ grantId: "g-rev-pend", accessToken: "acc-2", refreshToken: "ref-2" });
+      await store.setTokenRecord(r1.accessToken, r1, 86400);
+      await store.setTokenRecord(r2.accessToken, r2, 86400);
+      await store.setRefreshIndex(r2.refreshToken, r2.accessToken, 86400);
+      await store.setValidationCache(r1.accessToken, Math.floor(Date.now() / 1000), 30);
+      await store.setValidationCache(r2.accessToken, Math.floor(Date.now() / 1000), 30);
+
+      // Put refresh:{old} into pending claim state (minimal payload without optional fields).
+      await redis.set(
+        `elnora:mcp:refresh:${r1.refreshToken}`,
+        JSON.stringify({
+          pending: true,
+          claimId: "claim-pending-rev",
+          oldAccessToken: r1.accessToken,
+          newAccessToken: r2.accessToken,
+          leaseUntil: Date.now() + 15_000,
+        }),
+        "EX",
+        86400,
+      );
+
+      // Wrong clientId must fail closed without touching anything.
+      expect(await store.revokeTokenAtomically(r1.refreshToken, "wrong-client", 86400)).toBeNull();
+      expect(await store.isGrantRevoked("g-rev-pend")).toBe(false);
+      expect(redis.rawHas(`elnora:mcp:refresh:${r1.refreshToken}`)).toBe(true);
+      expect(await store.getTokenRecord(r1.accessToken)).toEqual(r1);
+      expect(await store.getTokenRecord(r2.accessToken)).toEqual(r2);
+
+      // Right clientId tombstones grantId first and purges oldAccessToken, newAccessToken, newRefreshToken, and refresh:{old}.
+      expect(await store.revokeTokenAtomically(r1.refreshToken, r1.clientId, 86400)).toBe("refresh");
+      expect(await store.isGrantRevoked("g-rev-pend")).toBe(true);
+      expect(redis.rawHas(`elnora:mcp:refresh:${r1.refreshToken}`)).toBe(false);
+      expect(await store.getTokenRecord(r1.accessToken)).toBeUndefined();
+      expect(await store.getValidationCache(r1.accessToken)).toBeUndefined();
+      expect(await store.getTokenRecord(r2.accessToken)).toBeUndefined();
+      expect(await store.getValidationCache(r2.accessToken)).toBeUndefined();
+      expect(await store.getRefreshIndex(r2.refreshToken)).toBeUndefined();
+
+      // Also verify revoking oldAccessToken while refresh:{old} is pending purges both old and new tokens.
+      const r3 = makeRecord({ grantId: "g-rev-pend-acc", accessToken: "acc-3", refreshToken: "ref-3" });
+      const r4 = makeRecord({ grantId: "g-rev-pend-acc", accessToken: "acc-4", refreshToken: "ref-4" });
+      await store.setTokenRecord(r3.accessToken, r3, 86400);
+      await store.setTokenRecord(r4.accessToken, r4, 86400);
+      await store.setRefreshIndex(r4.refreshToken, r4.accessToken, 86400);
+      await redis.set(
+        `elnora:mcp:refresh:${r3.refreshToken}`,
+        JSON.stringify({
+          pending: true,
+          claimId: "claim-pending-rev-acc",
+          oldAccessToken: r3.accessToken,
+          newAccessToken: r4.accessToken,
+          leaseUntil: Date.now() + 15_000,
+        }),
+        "EX",
+        86400,
+      );
+
+      expect(await store.revokeTokenAtomically(r3.accessToken, r3.clientId, 86400)).toBe("access");
+      expect(await store.isGrantRevoked("g-rev-pend-acc")).toBe(true);
+      expect(redis.rawHas(`elnora:mcp:refresh:${r3.refreshToken}`)).toBe(false);
+      expect(await store.getTokenRecord(r3.accessToken)).toBeUndefined();
+      expect(await store.getTokenRecord(r4.accessToken)).toBeUndefined();
+      expect(await store.getRefreshIndex(r4.refreshToken)).toBeUndefined();
+
+      for (const cmd of redis.commandHistory) {
+        expect(cmd.keys.length).toBeLessThanOrEqual(1);
+      }
     });
   });
 });

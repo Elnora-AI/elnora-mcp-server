@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { Redis } from "ioredis";
 import { AuthorizationSession, CachedApiKeyValidationResult, ApiKeyValidationResult, TokenRecord } from "../types.js";
 import { TokenStore } from "./token-store.js";
@@ -22,8 +23,22 @@ interface GrantLineageRecord {
   newRefreshToken?: string;
 }
 
+interface PendingRefreshClaim {
+  pending: true;
+  claimId: string;
+  oldAccessToken: string;
+  newAccessToken: string;
+  leaseUntil: number;
+  newRefreshToken?: string;
+  grantId?: string;
+  clientId?: string;
+}
+
 /** Maximum lineage hops followed during eager cleanup on revocation. */
 const MAX_LINEAGE_HOPS = 16;
+
+/** Lease duration (ms) for an in-flight refresh rotation claim before a retry may recover a crashed worker. */
+const REFRESH_CLAIM_LEASE_MS = 15_000;
 
 /**
  * Single-key Lua script for conditional token record update (cluster-safe: KEYS[1] only).
@@ -41,13 +56,89 @@ end
 `;
 
 /**
- * Single-key Lua script for atomic compare-and-delete on the old refresh index (cluster-safe: KEYS[1] only).
- * Guarantees at most one concurrent refresh rotation can claim a given refresh token.
+ * Single-key Lua script for atomic leased claim on the old refresh index (cluster-safe: KEYS[1] only).
+ * Transitions refresh:{oldRefreshToken} in place from oldAccessToken (or an expired pending claim
+ * matching expectedExpiredClaimId) to a new pending claim JSON while preserving remaining TTL.
+ * Guarantees at most one concurrent refresh rotation (or post-crash recovery retry) can win.
  * KEYS[1] = refresh index key
  * ARGV[1] = expected oldAccessToken
+ * ARGV[2] = pending claim JSON
+ * ARGV[3] = expected expired claimId ("" for normal claim)
+ * ARGV[4] = current epoch ms
  */
 const CLAIM_REFRESH_INDEX_LUA = `
-if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+local current = redis.call('GET', KEYS[1])
+if not current then return 0 end
+
+local canClaim = false
+if current == ARGV[1] then
+  canClaim = true
+elseif ARGV[3] and ARGV[3] ~= '' then
+  local nowMs = tonumber(ARGV[4])
+  local ok, parsed = pcall(cjson.decode, current)
+  if nowMs
+     and ok
+     and type(parsed) == 'table'
+     and parsed.pending == true
+     and parsed.oldAccessToken == ARGV[1]
+     and parsed.claimId == ARGV[3]
+     and type(parsed.leaseUntil) == 'number'
+     and nowMs >= parsed.leaseUntil then
+    canClaim = true
+  end
+end
+
+if not canClaim then return 0 end
+
+local pttl = redis.call('PTTL', KEYS[1])
+if pttl == -1 then
+  redis.call('SET', KEYS[1], ARGV[2])
+elseif pttl > 0 then
+  redis.call('SET', KEYS[1], ARGV[2], 'PX', pttl)
+else
+  return 0
+end
+return 1
+`;
+
+/**
+ * Single-key CAS Lua script to restore refresh:{oldRefreshToken} back to oldAccessToken on write
+ * failure, only if the key still carries our exact claimId (preserving remaining key TTL).
+ * KEYS[1] = refresh index key
+ * ARGV[1] = expected claimId
+ * ARGV[2] = oldAccessToken to restore
+ */
+const RESTORE_REFRESH_INDEX_LUA = `
+local current = redis.call('GET', KEYS[1])
+if not current then return 0 end
+local ok, parsed = pcall(cjson.decode, current)
+if not ok or type(parsed) ~= 'table' or parsed.pending ~= true or parsed.claimId ~= ARGV[1] then
+  return 0
+end
+local pttl = redis.call('PTTL', KEYS[1])
+if pttl == -1 then
+  redis.call('SET', KEYS[1], ARGV[2])
+elseif pttl > 0 then
+  redis.call('SET', KEYS[1], ARGV[2], 'PX', pttl)
+else
+  return 0
+end
+return 1
+`;
+
+/**
+ * Single-key CAS Lua script to delete refresh:{oldRefreshToken} once replacement tokens are
+ * committed, only if the key still carries our exact claimId.
+ * KEYS[1] = refresh index key
+ * ARGV[1] = expected claimId
+ */
+const FINALIZE_REFRESH_CLAIM_LUA = `
+local current = redis.call('GET', KEYS[1])
+if not current then return 0 end
+local ok, parsed = pcall(cjson.decode, current)
+if not ok or type(parsed) ~= 'table' or parsed.pending ~= true or parsed.claimId ~= ARGV[1] then
+  return 0
+end
 redis.call('DEL', KEYS[1])
 return 1
 `;
@@ -112,6 +203,45 @@ function parseLineage(raw: string | null): GrantLineageRecord | undefined {
   return undefined;
 }
 
+function parsePendingRefreshClaim(raw: string | null): PendingRefreshClaim | undefined {
+  if (!raw || !raw.startsWith("{")) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as Partial<PendingRefreshClaim>;
+    if (
+      parsed &&
+      parsed.pending === true &&
+      typeof parsed.claimId === "string" &&
+      parsed.claimId !== "" &&
+      typeof parsed.oldAccessToken === "string" &&
+      parsed.oldAccessToken !== "" &&
+      typeof parsed.newAccessToken === "string" &&
+      parsed.newAccessToken !== "" &&
+      typeof parsed.leaseUntil === "number" &&
+      Number.isFinite(parsed.leaseUntil)
+    ) {
+      return {
+        pending: true,
+        claimId: parsed.claimId,
+        oldAccessToken: parsed.oldAccessToken,
+        newAccessToken: parsed.newAccessToken,
+        leaseUntil: parsed.leaseUntil,
+        ...(typeof parsed.newRefreshToken === "string" && parsed.newRefreshToken
+          ? { newRefreshToken: parsed.newRefreshToken }
+          : {}),
+        ...(typeof parsed.grantId === "string" && parsed.grantId
+          ? { grantId: parsed.grantId }
+          : {}),
+        ...(typeof parsed.clientId === "string" && parsed.clientId
+          ? { clientId: parsed.clientId }
+          : {}),
+      };
+    }
+  } catch {
+    // Ignore malformed pending claim entries.
+  }
+  return undefined;
+}
+
 /**
  * Redis-backed TokenStore for production use.
  * Persists tokens across server restarts via standalone or cluster-mode Redis/Valkey.
@@ -122,7 +252,7 @@ function parseLineage(raw: string | null): GrantLineageRecord | undefined {
  * Key layout:
  * - elnora:mcp:session:{authCode}        → JSON AuthorizationSession (5 min TTL)
  * - elnora:mcp:token:{accessToken}       → JSON TokenRecord (30 day TTL)
- * - elnora:mcp:refresh:{refreshToken}    → accessToken (30 day TTL)
+ * - elnora:mcp:refresh:{refreshToken}    → accessToken or leased pending rotation claim JSON (30 day TTL)
  * - elnora:mcp:revoked-grant:{grantId}   → "1" revocation tombstone (30 day TTL)
  * - elnora:mcp:lineage:{oldToken}        → JSON { grantId, clientId, tokenType, newAccessToken?, newRefreshToken? } (30 day TTL)
  * - elnora:mcp:vcache:{accessToken}      → epoch seconds (30 sec TTL)
@@ -226,10 +356,34 @@ export class RedisTokenStore implements TokenStore {
     await this.redis.del(`${PREFIX_TOKEN}${accessToken}`);
   }
 
-  // --- Refresh index (refreshToken → accessToken mapping) ---
+  // --- Refresh index (refreshToken → accessToken mapping or leased pending rotation claim) ---
   async getRefreshIndex(refreshToken: string): Promise<string | undefined> {
-    const data = await this.redis.get(`${PREFIX_REFRESH}${refreshToken}`);
-    return data ?? undefined;
+    const raw = await this.redis.get(`${PREFIX_REFRESH}${refreshToken}`);
+    if (!raw) return undefined;
+
+    const pending = parsePendingRefreshClaim(raw);
+    if (!pending) {
+      return raw.startsWith("{") ? undefined : raw;
+    }
+
+    // Active in-flight rotation claim: reject concurrent readers until the lease expires.
+    if (Date.now() < pending.leaseUntil) {
+      return undefined;
+    }
+
+    // Expired pending claim (previous worker likely crashed mid-rotation):
+    if (pending.grantId && (await this.isGrantRevoked(pending.grantId))) {
+      return undefined;
+    }
+
+    // If the previous worker already persisted token:{newAccessToken}, never allow a second successor.
+    const successorExists = (await this.redis.exists(`${PREFIX_TOKEN}${pending.newAccessToken}`)) === 1;
+    if (successorExists) {
+      await this.cleanupCompletedPendingClaim(refreshToken, pending);
+      return undefined;
+    }
+
+    return pending.oldAccessToken;
   }
 
   async setRefreshIndex(refreshToken: string, accessToken: string, ttlSeconds: number): Promise<void> {
@@ -238,6 +392,45 @@ export class RedisTokenStore implements TokenStore {
 
   async deleteRefreshIndex(refreshToken: string): Promise<void> {
     await this.redis.del(`${PREFIX_REFRESH}${refreshToken}`);
+  }
+
+  private async restoreRefreshClaim(refreshToken: string, claimId: string, oldAccessToken: string): Promise<boolean> {
+    const result = await this.redis.call(
+      "EVAL",
+      RESTORE_REFRESH_INDEX_LUA,
+      "1",
+      `${PREFIX_REFRESH}${refreshToken}`,
+      claimId,
+      oldAccessToken,
+    );
+    return Number(result) === 1;
+  }
+
+  private async finalizeRefreshClaim(refreshToken: string, claimId: string): Promise<boolean> {
+    const result = await this.redis.call(
+      "EVAL",
+      FINALIZE_REFRESH_CLAIM_LUA,
+      "1",
+      `${PREFIX_REFRESH}${refreshToken}`,
+      claimId,
+    );
+    return Number(result) === 1;
+  }
+
+  private async cleanupCompletedPendingClaim(refreshToken: string, pending: PendingRefreshClaim): Promise<void> {
+    let newRefreshToken = pending.newRefreshToken;
+    if (!newRefreshToken) {
+      const successor = await this.getTokenRecord(pending.newAccessToken);
+      newRefreshToken = successor?.refreshToken;
+    }
+    if (!newRefreshToken) return;
+    const newRefreshExists = (await this.redis.exists(`${PREFIX_REFRESH}${newRefreshToken}`)) === 1;
+    if (!newRefreshExists) return;
+
+    const finalized = await this.finalizeRefreshClaim(refreshToken, pending.claimId);
+    if (finalized) {
+      await Promise.allSettled([this.deleteTokenRecord(pending.oldAccessToken)]);
+    }
   }
 
   // --- Grant family revocation & atomic rotation ---
@@ -262,25 +455,44 @@ export class RedisTokenStore implements TokenStore {
       return false;
     }
 
-    // 2. Verify the old access record and refresh index still match this grant family & client
-    // before writing provisional lineage keys.
-    const [existingRecord, indexedAccessToken] = await Promise.all([
+    // 2. Verify the old access record and raw refresh index still match this grant family & client
+    // before writing provisional lineage keys or attempting a claim.
+    const [existingRecord, rawRefreshIndex] = await Promise.all([
       this.getTokenRecord(oldAccessToken),
-      this.getRefreshIndex(oldRefreshToken),
+      this.redis.get(`${PREFIX_REFRESH}${oldRefreshToken}`),
     ]);
     if (
       !existingRecord ||
-      indexedAccessToken !== oldAccessToken ||
+      !rawRefreshIndex ||
       existingRecord.clientId !== newRecord.clientId ||
       (existingRecord.grantId || oldAccessToken) !== grantId
     ) {
       return false;
     }
 
-    // 3. Record provisional grant lineage (NX, single key each) BEFORE consuming oldRefreshToken.
+    let expectedExpiredClaimId = "";
+    if (rawRefreshIndex !== oldAccessToken) {
+      const pending = parsePendingRefreshClaim(rawRefreshIndex);
+      if (!pending || pending.oldAccessToken !== oldAccessToken) {
+        return false;
+      }
+      // Active lease held by another in-flight worker — never mint two successors.
+      if (Date.now() < pending.leaseUntil) {
+        return false;
+      }
+      // Expired pending claim from a crashed worker: check whether it already wrote the successor.
+      const successorExists = (await this.redis.exists(`${PREFIX_TOKEN}${pending.newAccessToken}`)) === 1;
+      if (successorExists) {
+        await this.cleanupCompletedPendingClaim(oldRefreshToken, pending);
+        return false;
+      }
+      expectedExpiredClaimId = pending.claimId;
+    }
+
+    // 3. Record provisional grant lineage (NX, single key each) BEFORE claiming oldRefreshToken.
     // Using NX ensures a lagging losing concurrent rotation can never overwrite a winner's
-    // replacement pointers, while still ensuring any concurrent revocation arriving right after
-    // the refresh index is consumed always finds grantId and writes the tombstone.
+    // replacement pointers, while still ensuring any concurrent revocation always finds grantId
+    // and writes the tombstone.
     const provisionalAccessLineage: GrantLineageRecord = {
       grantId,
       clientId: newRecord.clientId,
@@ -294,61 +506,129 @@ export class RedisTokenStore implements TokenStore {
     await this.redis.set(`${PREFIX_LINEAGE}${oldAccessToken}`, JSON.stringify(provisionalAccessLineage), "EX", ttlSeconds, "NX");
     await this.redis.set(`${PREFIX_LINEAGE}${oldRefreshToken}`, JSON.stringify(provisionalRefreshLineage), "EX", ttlSeconds, "NX");
 
-    // 4. Atomically claim and consume oldRefreshToken via a single-key Lua script.
-    // Exactly one concurrent rotation can win; revoked or already-rotated grants return 0.
+    // 4. Atomically transition refresh:{oldRefreshToken} in place to a leased pending claim via
+    // a single-key Lua script (preserving remaining TTL). Exactly one concurrent rotation
+    // (or post-crash recovery retry) can win.
+    const claimNowMs = Date.now();
+    const claimId = crypto.randomBytes(16).toString("base64url");
+    const pendingClaim: PendingRefreshClaim = {
+      pending: true,
+      claimId,
+      oldAccessToken,
+      newAccessToken: newRecord.accessToken,
+      newRefreshToken: newRecord.refreshToken,
+      grantId,
+      clientId: newRecord.clientId,
+      leaseUntil: claimNowMs + REFRESH_CLAIM_LEASE_MS,
+    };
     const claimed = await this.redis.call(
       "EVAL",
       CLAIM_REFRESH_INDEX_LUA,
       "1",
       `${PREFIX_REFRESH}${oldRefreshToken}`,
       oldAccessToken,
+      JSON.stringify(pendingClaim),
+      expectedExpiredClaimId,
+      String(claimNowMs),
     );
     if (Number(claimed) !== 1) {
       return false;
     }
 
-    // 5. Re-verify the grant was neither tombstoned nor deleted while claiming oldRefreshToken.
-    const [revokedAfterClaim, oldAccessStillPresent] = await Promise.all([
-      this.isGrantRevoked(grantId),
-      this.redis.exists(`${PREFIX_TOKEN}${oldAccessToken}`),
-    ]);
-    if (revokedAfterClaim || oldAccessStillPresent !== 1) {
-      return false;
-    }
-
-    // 6. Now that this call is the sole rotation winner, record replacement token pointers in lineage
-    // BEFORE persisting the new tokens so any concurrent revocation observes them once tombstoned.
-    const committedAccessLineage: GrantLineageRecord = {
-      grantId,
-      clientId: newRecord.clientId,
-      tokenType: "access",
-      newAccessToken: newRecord.accessToken,
-      newRefreshToken: newRecord.refreshToken,
-    };
-    const committedRefreshLineage: GrantLineageRecord = {
-      grantId,
-      clientId: newRecord.clientId,
-      tokenType: "refresh",
-      newAccessToken: newRecord.accessToken,
-      newRefreshToken: newRecord.refreshToken,
-    };
-    await this.redis.set(`${PREFIX_LINEAGE}${oldAccessToken}`, JSON.stringify(committedAccessLineage), "EX", ttlSeconds);
-    await this.redis.set(`${PREFIX_LINEAGE}${oldRefreshToken}`, JSON.stringify(committedRefreshLineage), "EX", ttlSeconds);
-
-    // 7. Persist replacement token record and refresh index (single-key SETs).
+    // 5-7. Verify grant liveness, commit lineage pointers, and persist replacement tokens.
+    // On any synchronous write error, clean up partial new keys and CAS-restore
+    // refresh:{oldRefreshToken} back to oldAccessToken (if still carrying our claimId and not revoked)
+    // so an interrupted rotation never strands a valid grant.
     try {
+      // 5. Re-verify the grant was neither tombstoned nor deleted while claiming oldRefreshToken.
+      const [revokedAfterClaim, oldAccessStillPresent] = await Promise.all([
+        this.isGrantRevoked(grantId),
+        this.redis.exists(`${PREFIX_TOKEN}${oldAccessToken}`),
+      ]);
+      if (revokedAfterClaim || oldAccessStillPresent !== 1) {
+        await Promise.allSettled([this.finalizeRefreshClaim(oldRefreshToken, claimId)]);
+        return false;
+      }
+      if (Date.now() >= pendingClaim.leaseUntil) {
+        // Lease expired before any replacement key was written: CAS-restore back to oldAccessToken
+        // (no-op if another worker already reclaimed) so an unrevoked grant is never stranded.
+        await Promise.allSettled([this.restoreRefreshClaim(oldRefreshToken, claimId, oldAccessToken)]);
+        return false;
+      }
+
+      // 6. Now that this call is the sole rotation winner, record replacement token pointers in lineage
+      // BEFORE persisting the new tokens so any concurrent revocation observes them once tombstoned.
+      const committedAccessLineage: GrantLineageRecord = {
+        grantId,
+        clientId: newRecord.clientId,
+        tokenType: "access",
+        newAccessToken: newRecord.accessToken,
+        newRefreshToken: newRecord.refreshToken,
+      };
+      const committedRefreshLineage: GrantLineageRecord = {
+        grantId,
+        clientId: newRecord.clientId,
+        tokenType: "refresh",
+        newAccessToken: newRecord.accessToken,
+        newRefreshToken: newRecord.refreshToken,
+      };
+      await this.redis.set(`${PREFIX_LINEAGE}${oldAccessToken}`, JSON.stringify(committedAccessLineage), "EX", ttlSeconds);
+      await this.redis.set(`${PREFIX_LINEAGE}${oldRefreshToken}`, JSON.stringify(committedRefreshLineage), "EX", ttlSeconds);
+
+      // 7. Persist replacement token record and refresh index (single-key SETs).
       await this.redis.set(`${PREFIX_TOKEN}${newRecord.accessToken}`, JSON.stringify(newRecord), "EX", ttlSeconds);
       await this.redis.set(`${PREFIX_REFRESH}${newRecord.refreshToken}`, newRecord.accessToken, "EX", ttlSeconds);
     } catch (err) {
-      await Promise.allSettled([
+      const cleanupResults = await Promise.allSettled([
         this.deleteRefreshIndex(newRecord.refreshToken),
         this.deleteTokenRecord(newRecord.accessToken),
+        this.deleteValidationCache(newRecord.accessToken),
       ]);
+      const newKeysCleaned =
+        cleanupResults[0].status === "fulfilled" && cleanupResults[1].status === "fulfilled";
+      if (newKeysCleaned) {
+        const revokedCheck = await Promise.allSettled([this.isGrantRevoked(grantId)]);
+        if (revokedCheck[0].status === "fulfilled") {
+          if (revokedCheck[0].value) {
+            await Promise.allSettled([this.finalizeRefreshClaim(oldRefreshToken, claimId)]);
+          } else {
+            await Promise.allSettled([this.restoreRefreshClaim(oldRefreshToken, claimId, oldAccessToken)]);
+          }
+        }
+      }
       throw err;
     }
 
     // 8. Post-write fence: if revocation tombstoned the grant family during the swap window,
     // immediately purge the newly written replacement keys (single-key DELs) and fail closed.
+    if (await this.isGrantRevoked(grantId)) {
+      await Promise.allSettled([
+        this.finalizeRefreshClaim(oldRefreshToken, claimId),
+        this.deleteRefreshIndex(newRecord.refreshToken),
+        this.deleteTokenRecord(newRecord.accessToken),
+        this.deleteValidationCache(newRecord.accessToken),
+      ]);
+      return false;
+    }
+
+    // 9. Retire refresh:{oldRefreshToken} via single-key CAS Lua (only if still our claimId).
+    // If our claim was lost (revoked or reclaimed after lease expiry while stalled), purge the
+    // newly written replacement keys and fail closed so two successors can never coexist.
+    const finalized = await this.finalizeRefreshClaim(oldRefreshToken, claimId);
+    if (!finalized) {
+      await Promise.allSettled([
+        this.deleteRefreshIndex(newRecord.refreshToken),
+        this.deleteTokenRecord(newRecord.accessToken),
+        this.deleteValidationCache(newRecord.accessToken),
+      ]);
+      return false;
+    }
+
+    // 10. Best-effort cleanup of old access token now that both replacement keys are live
+    // and the old refresh index has been retired.
+    await Promise.allSettled([this.deleteTokenRecord(oldAccessToken)]);
+
+    // Final fence in case revocation landed between Step 8 and Step 9.
     if (await this.isGrantRevoked(grantId)) {
       await Promise.allSettled([
         this.deleteRefreshIndex(newRecord.refreshToken),
@@ -407,39 +687,105 @@ export class RedisTokenStore implements TokenStore {
       const grantId = accessRecord.grantId || token;
       // Write tombstone FIRST so no concurrent or future refresh/read on this grantId can survive.
       await this.markGrantRevoked(grantId, tombstoneTtlSeconds);
+      const seeds = [token];
       if (accessRecord.refreshToken) {
+        seeds.push(accessRecord.refreshToken);
+        const rawRefresh = await this.redis.get(`${PREFIX_REFRESH}${accessRecord.refreshToken}`);
+        const pending = parsePendingRefreshClaim(rawRefresh);
         await this.deleteRefreshIndex(accessRecord.refreshToken);
+        if (pending) {
+          const newRecord = await this.getTokenRecord(pending.newAccessToken);
+          await this.deleteTokenRecord(pending.newAccessToken);
+          await this.deleteValidationCache(pending.newAccessToken);
+          seeds.push(pending.newAccessToken);
+          const newRefreshTokens = new Set<string>(
+            [pending.newRefreshToken, newRecord?.refreshToken].filter((v): v is string => Boolean(v)),
+          );
+          for (const newRef of newRefreshTokens) {
+            await this.deleteRefreshIndex(newRef);
+            seeds.push(newRef);
+          }
+        }
       }
       await this.deleteTokenRecord(token);
       await this.deleteValidationCache(token);
 
       // Eagerly purge any rotated replacements, then re-read lineage once more to catch any
       // rotation that committed while the tombstone was being written.
-      const seeds = accessRecord.refreshToken ? [token, accessRecord.refreshToken] : [token];
       await this.purgeLineageReplacements(seeds, grantId);
       await this.purgeLineageReplacements(seeds, grantId);
       return "access";
     }
 
-    // 2. Check active refresh token index (single key).
-    const accessKey = await this.redis.get(`${PREFIX_REFRESH}${token}`);
-    if (accessKey) {
-      const refreshRecord = parseTokenRecord(await this.redis.get(`${PREFIX_TOKEN}${accessKey}`));
-      if (refreshRecord) {
-        if (refreshRecord.clientId !== clientId) {
-          return null;
+    // 2. Check active refresh token index (single key) — either a plain accessToken or a pending rotation claim.
+    const rawRefresh = await this.redis.get(`${PREFIX_REFRESH}${token}`);
+    if (rawRefresh) {
+      const pending = parsePendingRefreshClaim(rawRefresh);
+      if (pending) {
+        const [oldRecord, newRecord] = await Promise.all([
+          this.getTokenRecord(pending.oldAccessToken),
+          this.getTokenRecord(pending.newAccessToken),
+        ]);
+        let grantId: string | undefined;
+        const authoritativeRecord = oldRecord ?? newRecord;
+        if (authoritativeRecord) {
+          if (authoritativeRecord.clientId !== clientId) {
+            return null;
+          }
+          grantId = authoritativeRecord.grantId || pending.grantId || pending.oldAccessToken;
+        } else if (pending.clientId) {
+          if (pending.clientId !== clientId) {
+            return null;
+          }
+          grantId = pending.grantId || pending.oldAccessToken;
+        } else {
+          const lineage = parseLineage(await this.redis.get(`${PREFIX_LINEAGE}${token}`));
+          if (!lineage || lineage.clientId !== clientId) {
+            return null;
+          }
+          grantId = lineage.grantId;
         }
-        const grantId = refreshRecord.grantId || accessKey;
-        // Tombstone FIRST, then delete active keys, then purge rotated replacements twice.
+
+        // Tombstone FIRST, then purge refresh:{token}, oldAccessToken, newAccessToken, and newRefreshToken.
         await this.markGrantRevoked(grantId, tombstoneTtlSeconds);
         await this.deleteRefreshIndex(token);
-        await this.deleteTokenRecord(accessKey);
-        await this.deleteValidationCache(accessKey);
+        await this.deleteTokenRecord(pending.oldAccessToken);
+        await this.deleteValidationCache(pending.oldAccessToken);
+        await this.deleteTokenRecord(pending.newAccessToken);
+        await this.deleteValidationCache(pending.newAccessToken);
 
-        const seeds = [token, accessKey];
+        const seeds = [token, pending.oldAccessToken, pending.newAccessToken];
+        const newRefreshTokens = new Set<string>(
+          [pending.newRefreshToken, newRecord?.refreshToken].filter((v): v is string => Boolean(v)),
+        );
+        for (const newRef of newRefreshTokens) {
+          await this.deleteRefreshIndex(newRef);
+          seeds.push(newRef);
+        }
+
         await this.purgeLineageReplacements(seeds, grantId);
         await this.purgeLineageReplacements(seeds, grantId);
         return "refresh";
+      }
+
+      if (!rawRefresh.startsWith("{")) {
+        const refreshRecord = parseTokenRecord(await this.redis.get(`${PREFIX_TOKEN}${rawRefresh}`));
+        if (refreshRecord) {
+          if (refreshRecord.clientId !== clientId) {
+            return null;
+          }
+          const grantId = refreshRecord.grantId || rawRefresh;
+          // Tombstone FIRST, then delete active keys, then purge rotated replacements twice.
+          await this.markGrantRevoked(grantId, tombstoneTtlSeconds);
+          await this.deleteRefreshIndex(token);
+          await this.deleteTokenRecord(rawRefresh);
+          await this.deleteValidationCache(rawRefresh);
+
+          const seeds = [token, rawRefresh];
+          await this.purgeLineageReplacements(seeds, grantId);
+          await this.purgeLineageReplacements(seeds, grantId);
+          return "refresh";
+        }
       }
       // If the access record disappeared mid-rotation, fall through to lineage lookup below.
     }
