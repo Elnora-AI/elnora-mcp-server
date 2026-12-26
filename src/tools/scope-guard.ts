@@ -18,9 +18,9 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   elnora_tasks_create: ["tasks:write"], // + messages:write dynamically when `message` is provided
   elnora_tasks_send: ["messages:write"],
   elnora_tasks_messages: ["messages:read"],
-  elnora_tasks_update: ["tasks:write"],
+  elnora_tasks_update: ["tasks:read", "tasks:write"],
   elnora_tasks_archive: ["tasks:write"],
-  elnora_tasks_unarchive: ["tasks:write"],
+  elnora_tasks_unarchive: ["tasks:read", "tasks:write"],
   elnora_tasks_attachments: ["tasks:read", "files:read"],
   elnora_tasks_attachmentContent: ["tasks:read", "files:read"],
   elnora_tasks_deleteAttachment: ["tasks:write", "files:write"],
@@ -47,7 +47,7 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   elnora_files_uploadBatch: ["files:write"],
   elnora_files_confirmUpload: ["files:write"],
   elnora_files_download: ["files:read"],
-  elnora_files_update: ["files:write"],
+  elnora_files_update: ["files:read", "files:write"],
   elnora_files_archive: ["files:write"],
   elnora_files_archived: ["files:read"],
   elnora_files_restore: ["files:write"],
@@ -55,7 +55,7 @@ export const TOOL_SCOPES: Record<string, string[]> = {
   elnora_files_versions: ["files:read"],
   elnora_files_versionContent: ["files:read"],
   elnora_files_createVersion: ["files:write"],
-  elnora_files_edit: ["files:write"],
+  elnora_files_edit: ["files:read", "files:write"],
   elnora_files_officeText: ["files:read"],
   elnora_files_promote: ["files:write"],
   elnora_files_fork: ["files:write"],
@@ -106,8 +106,8 @@ export const TOOL_SCOPES: Record<string, string[]> = {
 
   // KB review queue (canonical files:read / files:write)
   elnora_review_list: ["files:read"],
-  elnora_review_approve: ["files:write"],
-  elnora_review_reject: ["files:write"],
+  elnora_review_approve: ["files:read", "files:write"],
+  elnora_review_reject: ["files:read", "files:write"],
 
   // Search (task search also inspects messages, so it requires messages:read)
   elnora_search_tasks: ["tasks:read", "messages:read"],
@@ -184,11 +184,11 @@ export const TOOL_ACTION_SCOPES: Record<string, Record<string, string[]>> = {
     versions: ["routines:read"],
     orgList: ["routines:read"],
     create: ["routines:write"],
-    update: ["routines:write"],
+    update: ["routines:read", "routines:write"],
     delete: ["routines:write"],
     runNow: ["routines:write"],
     orgSetEnabled: ["routines:write"],
-    takeOver: ["routines:write"],
+    takeOver: ["routines:read", "routines:write"],
   },
   elnora_skills: {
     list: ["skills:read"],
@@ -284,9 +284,9 @@ export const TOOL_ACTION_SCOPES: Record<string, Record<string, string[]>> = {
     filesUnshare: ["files:write"],
     filesUploadContent: ["files:write"],
     tasksArchive: ["tasks:write"],
-    tasksUnarchive: ["tasks:write"],
-    reviewApprove: ["files:write"],
-    reviewReject: ["files:write"],
+    tasksUnarchive: ["tasks:read", "tasks:write"],
+    reviewApprove: ["files:read", "files:write"],
+    reviewReject: ["files:read", "files:write"],
   },
 };
 

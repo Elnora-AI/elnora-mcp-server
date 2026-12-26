@@ -50,6 +50,25 @@ describe("checkToolScopes", () => {
     expect(checkToolScopes("elnora_files_run", ["files:read", "files:write", "messages:write"])).toEqual([]);
   });
 
+  it.each([
+    ["elnora_files_update", undefined, "files"],
+    ["elnora_files_edit", undefined, "files"],
+    ["elnora_review_approve", undefined, "files"],
+    ["elnora_review_reject", undefined, "files"],
+    ["elnora_bulk", "reviewApprove", "files"],
+    ["elnora_bulk", "reviewReject", "files"],
+    ["elnora_tasks_update", undefined, "tasks"],
+    ["elnora_tasks_unarchive", undefined, "tasks"],
+    ["elnora_bulk", "tasksUnarchive", "tasks"],
+    ["elnora_routines", "update", "routines"],
+    ["elnora_routines", "takeOver", "routines"],
+  ])("%s %s needs %s:read too, because the answer shows the item", (tool, action, resource) => {
+    const params = action ? { action } : {};
+    expect(checkToolScopes(tool, [`${resource}:write`], params)).toEqual([`${resource}:read`]);
+    expect(checkToolScopes(tool, [`${resource}:read`], params)).toEqual([`${resource}:write`]);
+    expect(checkToolScopes(tool, [`${resource}:read`, `${resource}:write`], params)).toEqual([]);
+  });
+
   it("requires both tasks:write and files:write for elnora_tasks_deleteAttachment", () => {
     expect(checkToolScopes("elnora_tasks_deleteAttachment", ["tasks:write"])).toEqual(["files:write"]);
     expect(checkToolScopes("elnora_tasks_deleteAttachment", ["files:write"])).toEqual(["tasks:write"]);

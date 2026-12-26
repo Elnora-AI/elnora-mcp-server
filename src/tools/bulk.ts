@@ -44,7 +44,7 @@ export function registerBulkTools(
     {
       title: "elnora_bulk",
       description:
-        "Execute up to 50 bulk actions in one round-trip with bounded concurrency and partial-failure reporting. Actions: filesMove, filesArchive, filesRestore, filesCopy, filesShare, filesUnshare, filesUploadContent, reviewApprove, reviewReject (files:write); tasksArchive, tasksUnarchive (tasks:write). filesUploadContent takes up to about 700 KB per call; for more use elnora_files_upload, PUT the bytes to its uploadUrl, then elnora_files_confirmUpload.",
+        "Execute up to 50 bulk actions in one round-trip with bounded concurrency and partial-failure reporting. Actions: filesMove, filesArchive, filesRestore, filesCopy, filesShare, filesUnshare, filesUploadContent (files:write); reviewApprove, reviewReject (files:read and files:write); tasksArchive (tasks:write); tasksUnarchive (tasks:read and tasks:write). filesUploadContent takes up to about 700 KB per call; for more use elnora_files_upload, PUT the bytes to its uploadUrl, then elnora_files_confirmUpload.",
       inputSchema: {
         action: z.enum([
           "filesMove",

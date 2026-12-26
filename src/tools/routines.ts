@@ -30,7 +30,7 @@ export function registerRoutineTools(
     {
       title: "elnora_routines",
       description:
-        "Manage scheduled and command routines. Actions: list, get, versions, orgList (routines:read); create, update, delete, runNow, orgSetEnabled, takeOver (routines:write). " +
+        "Manage scheduled and command routines. Actions: list, get, versions, orgList (routines:read); create, delete, runNow, orgSetEnabled (routines:write); update, takeOver (routines:read and routines:write). " +
         `A new routine or an edit does not apply at once. ${WAITS_FOR_OWNER} ` +
         "Until then a new routine does not run, and an active one keeps its old version. " +
         "Pause and resume work at once. runNow uses credits.",
