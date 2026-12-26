@@ -228,7 +228,7 @@ export function registerFileTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    }, { holdsFile: () => true }),
   );
 
   server.registerTool(
@@ -468,7 +468,7 @@ export function registerFileTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    }, { holdsFile: () => true }),
   );
 
   server.registerTool(
@@ -633,7 +633,7 @@ export function registerFileTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    }, { holdsFile: () => true }),
   );
 
   server.registerTool(

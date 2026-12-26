@@ -180,6 +180,6 @@ export function registerCreditsUsageTools(
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
       }
-    }),
+    }, { holdsFile: ({ action }) => action.endsWith("Csv") }),
   );
 }

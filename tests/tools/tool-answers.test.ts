@@ -14,6 +14,7 @@ function make() {
   const client = {
     get: vi.fn().mockResolvedValue({}), post: vi.fn().mockResolvedValue({}), put: vi.fn().mockResolvedValue({}),
     del: vi.fn().mockResolvedValue({}), getWithHeaders: vi.fn(), getBytes: vi.fn(), getPresignedBytes: vi.fn(),
+    getBytesFollowingTrustedStorageRedirect: vi.fn(),
     putPresignedBytes: vi.fn().mockResolvedValue(undefined), sendMessage: vi.fn().mockResolvedValue({}), stopOnRateLimit: vi.fn(),
   };
   const ctx: RequestContext = { client: client as unknown as ElnoraApiClient, clientId: "t", scopes: ALL_SCOPES };
@@ -180,6 +181,25 @@ it("the short catalogue keeps the main rates and the unit prices, and a long one
   const long = json(await invoke("elnora_models", { action: "catalogue" }));
   expect(long.models).toHaveLength(315);
   expect(long.hint).toContain("compact=false");
+});
+
+it.each([
+  ["elnora_files_content", { fileId: ID }],
+  ["elnora_files_versionContent", { fileId: ID, versionId: V }],
+  ["elnora_files_download", { fileId: ID }],
+  ["elnora_tasks_attachmentContent", { taskId: ID, attachmentId: V }],
+  ["elnora_orgs_export", { action: "download", orgId: ID, jobId: V }],
+  ["elnora_credits_usage", { action: "queryCsv" }],
+])("%s does not cut the file in its answer", async (name, args) => {
+  const { client, invoke } = make();
+  const file = { data: Buffer.alloc(150_000, "a"), contentType: "text/csv", headers: {}, exceededLimit: false, sizeBytes: 150_000 };
+  client.get.mockResolvedValue({ downloadUrl: "https://storage.example/file" });
+  for (const read of [client.getBytes, client.getPresignedBytes, client.getBytesFollowingTrustedStorageRedirect]) read.mockResolvedValue(file);
+
+  const answer = json(await invoke(name, args));
+
+  expect(answer.truncated).toBeUndefined();
+  expect((answer.content ?? answer.csv).length).toBeGreaterThanOrEqual(150_000);
 });
 
 describe("usage: limit and cursor", () => {
