@@ -305,6 +305,158 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
       expect(await store.getRefreshIndex(revNew.refreshToken)).toBeUndefined();
       expect(await cleanupRedis.get(`${TEST_PREFIX}refresh:${revOld.refreshToken}`)).toBeNull();
     });
+
+    it("deletes orphaned token:{newAccess} and recovers cleanly after crash between token:{newAccess} and refresh:{newRefresh} on real Redis", async () => {
+      // 1. Crash AFTER writing token:{newAccess} (and vcache) but BEFORE writing refresh:{newRefresh}:
+      // After lease expiry, orphan is deleted and grant recovers cleanly on retry.
+      const grantId = "grant-family-mid-crash";
+      const oldRecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "mc-old-acc", refreshToken: "mc-old-ref" };
+      const orphanRecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "mc-orphan-acc", refreshToken: "mc-orphan-ref" };
+      const recoveredRecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "mc-ok-acc", refreshToken: "mc-ok-ref" };
+
+      await store.setTokenRecord(oldRecord.accessToken, oldRecord, 3600);
+      await store.setTokenRecord(orphanRecord.accessToken, orphanRecord, 3600);
+      await store.setValidationCache(orphanRecord.accessToken, Math.floor(Date.now() / 1000), 30);
+      await cleanupRedis.set(
+        `${TEST_PREFIX}refresh:${oldRecord.refreshToken}`,
+        JSON.stringify({
+          pending: true,
+          claimId: "expired-mid-crash-claim",
+          oldAccessToken: oldRecord.accessToken,
+          newAccessToken: orphanRecord.accessToken,
+          newRefreshToken: orphanRecord.refreshToken,
+          grantId,
+          clientId: oldRecord.clientId,
+          leaseUntil: Date.now() - 1000,
+        }),
+        "EX",
+        3600,
+      );
+
+      expect(await store.getRefreshIndex(oldRecord.refreshToken)).toBe(oldRecord.accessToken);
+      expect(await store.getTokenRecord(orphanRecord.accessToken)).toBeUndefined();
+      expect(await store.getValidationCache(orphanRecord.accessToken)).toBeUndefined();
+
+      expect(
+        await store.rotateGrantAtomically(oldRecord.accessToken, oldRecord.refreshToken, grantId, recoveredRecord, 3600),
+      ).toBe(true);
+      expect(await store.getTokenRecord(recoveredRecord.accessToken)).toEqual(recoveredRecord);
+      expect(await store.getRefreshIndex(recoveredRecord.refreshToken)).toBe(recoveredRecord.accessToken);
+      expect(await store.getRefreshIndex(oldRecord.refreshToken)).toBeUndefined();
+      expect(await store.getTokenRecord(oldRecord.accessToken)).toBeUndefined();
+
+      // 2. Crash AFTER writing BOTH token:{newAccess} AND refresh:{newRefresh}:
+      // After lease expiry, stale pending claim and oldAccessToken are cleaned up; NO second successor is minted.
+      const doneGrantId = "grant-family-both-written";
+      const doneOld: TokenRecord = { ...mockTokenRecord, grantId: doneGrantId, accessToken: "bw-old-acc", refreshToken: "bw-old-ref" };
+      const doneNew: TokenRecord = { ...mockTokenRecord, grantId: doneGrantId, accessToken: "bw-new-acc", refreshToken: "bw-new-ref" };
+      const doneDup: TokenRecord = { ...mockTokenRecord, grantId: doneGrantId, accessToken: "bw-dup-acc", refreshToken: "bw-dup-ref" };
+
+      await store.setTokenRecord(doneOld.accessToken, doneOld, 3600);
+      await store.setTokenRecord(doneNew.accessToken, doneNew, 3600);
+      await store.setRefreshIndex(doneNew.refreshToken, doneNew.accessToken, 3600);
+      await cleanupRedis.set(
+        `${TEST_PREFIX}refresh:${doneOld.refreshToken}`,
+        JSON.stringify({
+          pending: true,
+          claimId: "expired-both-written-claim",
+          oldAccessToken: doneOld.accessToken,
+          newAccessToken: doneNew.accessToken,
+          newRefreshToken: doneNew.refreshToken,
+          grantId: doneGrantId,
+          clientId: doneOld.clientId,
+          leaseUntil: Date.now() - 1000,
+        }),
+        "EX",
+        3600,
+      );
+
+      expect(
+        await store.rotateGrantAtomically(doneOld.accessToken, doneOld.refreshToken, doneGrantId, doneDup, 3600),
+      ).toBe(false);
+      expect(await store.getTokenRecord(doneDup.accessToken)).toBeUndefined();
+      expect(await store.getRefreshIndex(doneDup.refreshToken)).toBeUndefined();
+      expect(await cleanupRedis.get(`${TEST_PREFIX}refresh:${doneOld.refreshToken}`)).toBeNull();
+      expect(await store.getTokenRecord(doneOld.accessToken)).toBeUndefined();
+      expect(await store.getTokenRecord(doneNew.accessToken)).toEqual(doneNew);
+      expect(await store.getRefreshIndex(doneNew.refreshToken)).toBe(doneNew.accessToken);
+    });
+
+    it("enforces stale-lease fencing on real Redis when slow worker A is reclaimed by worker B", async () => {
+      const grantId = "grant-family-live-fence";
+      const oldRecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "lf-old-acc", refreshToken: "lf-old-ref" };
+      const workerARecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "lf-a-acc", refreshToken: "lf-a-ref" };
+      const workerBRecord: TokenRecord = { ...mockTokenRecord, grantId, accessToken: "lf-b-acc", refreshToken: "lf-b-ref" };
+
+      await store.setTokenRecord(oldRecord.accessToken, oldRecord, 3600);
+      await store.setRefreshIndex(oldRecord.refreshToken, oldRecord.accessToken, 3600);
+
+      // Pause Worker A right before SET refresh:{rt-A} (after writing token:{at-A} and passing both fences).
+      let releaseWorkerA!: () => void;
+      let signalWorkerAPaused!: () => void;
+      const workerAPaused = new Promise<void>((resolve) => {
+        signalWorkerAPaused = resolve;
+      });
+      let pausedOnce = false;
+
+      const stalledClientA: RedisClientLike = {
+        get: (k) => cleanupRedis.get(k),
+        set: (async (k: string, v: string | Buffer | number, ...rest: unknown[]) => {
+          if (!pausedOnce && k === `${TEST_PREFIX}refresh:${workerARecord.refreshToken}`) {
+            pausedOnce = true;
+            signalWorkerAPaused();
+            await new Promise<void>((resolve) => {
+              releaseWorkerA = resolve;
+            });
+          }
+          return (cleanupRedis.set as (...a: unknown[]) => Promise<"OK" | null>)(k, v, ...rest);
+        }) as RedisClientLike["set"],
+        del: ((...keys: string[]) => cleanupRedis.del(...keys)) as RedisClientLike["del"],
+        exists: ((...keys: string[]) => cleanupRedis.exists(...keys)) as RedisClientLike["exists"],
+        call: ((cmd: string, ...args: unknown[]) => cleanupRedis.call(cmd, ...(args as string[]))) as RedisClientLike["call"],
+        ping: () => cleanupRedis.ping(),
+        quit: () => Promise.resolve("OK" as const),
+      };
+      const storeA = new RedisTokenStore(stalledClientA);
+
+      const workerAPromise = storeA.rotateGrantAtomically(
+        oldRecord.accessToken,
+        oldRecord.refreshToken,
+        grantId,
+        workerARecord,
+        3600,
+      );
+      await workerAPaused;
+
+      // Expire Worker A's pending claim lease in Redis so Worker B can reclaim it on real Redis.
+      const rawPending = await cleanupRedis.get(`${TEST_PREFIX}refresh:${oldRecord.refreshToken}`);
+      expect(rawPending).not.toBeNull();
+      const pendingObj = JSON.parse(rawPending!) as Record<string, unknown>;
+      pendingObj.leaseUntil = Date.now() - 1000;
+      await cleanupRedis.set(`${TEST_PREFIX}refresh:${oldRecord.refreshToken}`, JSON.stringify(pendingObj), "EX", 3600);
+
+      // Worker B reclaims (deleting orphaned token:{at-A}) and completes rotation.
+      expect(
+        await store.rotateGrantAtomically(oldRecord.accessToken, oldRecord.refreshToken, grantId, workerBRecord, 3600),
+      ).toBe(true);
+      expect(await store.getTokenRecord(workerBRecord.accessToken)).toEqual(workerBRecord);
+      expect(await store.getRefreshIndex(workerBRecord.refreshToken)).toBe(workerBRecord.accessToken);
+
+      // Release Worker A: it writes refresh:{rt-A}, immediately fails real FINALIZE_REFRESH_CLAIM_LUA,
+      // purges ONLY (at-A, rt-A), and leaves Worker B's keys and lineage 100% intact.
+      releaseWorkerA();
+      expect(await workerAPromise).toBe(false);
+      expect(await store.getTokenRecord(workerARecord.accessToken)).toBeUndefined();
+      expect(await store.getRefreshIndex(workerARecord.refreshToken)).toBeUndefined();
+      expect(await store.getTokenRecord(workerBRecord.accessToken)).toEqual(workerBRecord);
+      expect(await store.getRefreshIndex(workerBRecord.refreshToken)).toBe(workerBRecord.accessToken);
+
+      // Verify Worker B's committed lineage was NOT clobbered by Worker A.
+      expect(await store.revokeTokenAtomically(oldRecord.refreshToken, oldRecord.clientId, 3600)).toBe("refresh");
+      expect(await store.isGrantRevoked(grantId)).toBe(true);
+      expect(await store.getTokenRecord(workerBRecord.accessToken)).toBeUndefined();
+      expect(await store.getRefreshIndex(workerBRecord.refreshToken)).toBeUndefined();
+    });
   });
 
   describe("validation cache", () => {

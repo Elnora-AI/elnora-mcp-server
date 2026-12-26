@@ -267,7 +267,7 @@ class ClusterEnforcingRedisMock implements RedisClientLike {
       } else {
         result = 0;
       }
-    } else if (script.includes("parsed.leaseUntil")) {
+    } else if (script.includes("parsed.oldAccessToken")) {
       // CLAIM_REFRESH_INDEX_LUA
       const entry = this.getEntry(key);
       if (!entry) {
@@ -341,6 +341,12 @@ class ClusterEnforcingRedisMock implements RedisClientLike {
         try {
           const parsed = JSON.parse(entry.value) as Record<string, unknown>;
           matched = Boolean(parsed && typeof parsed === "object" && parsed.pending === true && parsed.claimId === argv[0]);
+          if (matched && argv[1] && argv[1] !== "") {
+            const nowMs = Number(argv[1]);
+            if (!Number.isFinite(nowMs) || typeof parsed.leaseUntil !== "number" || nowMs >= parsed.leaseUntil) {
+              matched = false;
+            }
+          }
         } catch {
           matched = false;
         }
@@ -891,6 +897,62 @@ describe("RedisTokenStore — cluster-mode CROSSSLOT safety & concurrency races"
         nowSpy.mockRestore();
       }
     });
+
+    it("tombstones grantId on upstream permanent refresh rejection (400 invalid_grant) across both exchangeRefreshToken and verifyAccessToken in-place renewal", async () => {
+      const makeInvalidGrantError = (description: string) =>
+        Object.assign(new Error("Request failed with status code 400"), {
+          isAxiosError: true,
+          response: { status: 400, data: { error: "invalid_grant", error_description: description } },
+        });
+
+      // 1. Upstream permanent rejection on exchangeRefreshToken tombstones grantId and blocks concurrent rotation.
+      const provider = new ElnoraOAuthProvider(config, store, new InMemoryClientsStore());
+      const { client, tokens } = await issueTokens(provider);
+      const record = (await store.getTokenRecord(tokens.access_token))!;
+      const grantId = record.grantId!;
+
+      vi.mocked(axios.post).mockRejectedValueOnce(makeInvalidGrantError("Refresh token has expired."));
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(
+        InvalidGrantError,
+      );
+
+      expect(await store.isGrantRevoked(grantId)).toBe(true);
+      expect(await store.getTokenRecord(tokens.access_token)).toBeUndefined();
+      expect(await store.getRefreshIndex(tokens.refresh_token!)).toBeUndefined();
+      const rogueReplacement = makeRecord({
+        grantId,
+        clientId: client.client_id,
+        accessToken: "rogue-at-1",
+        refreshToken: "rogue-rt-1",
+      });
+      expect(
+        await store.rotateGrantAtomically(tokens.access_token, tokens.refresh_token!, grantId, rogueReplacement, 86400),
+      ).toBe(false);
+      expect(await store.getTokenRecord(rogueReplacement.accessToken)).toBeUndefined();
+
+      // 2. Upstream permanent rejection on verifyAccessToken in-place renewal also tombstones grantId.
+      const second = await issueTokens(provider);
+      const secondRecord = (await store.getTokenRecord(second.tokens.access_token))!;
+      const secondGrantId = secondRecord.grantId!;
+
+      vi.mocked(axios.post).mockResolvedValueOnce({ data: { valid: false } });
+      vi.mocked(axios.post).mockRejectedValueOnce(makeInvalidGrantError("Access to this organization has ended."));
+      await expect(provider.verifyAccessToken(second.tokens.access_token)).rejects.toBeInstanceOf(InvalidTokenError);
+
+      expect(await store.isGrantRevoked(secondGrantId)).toBe(true);
+      expect(await store.getTokenRecord(second.tokens.access_token)).toBeUndefined();
+      expect(await store.getRefreshIndex(second.tokens.refresh_token!)).toBeUndefined();
+      await expect(
+        provider.exchangeRefreshToken(second.client, second.tokens.refresh_token!),
+      ).rejects.toBeInstanceOf(InvalidGrantError);
+
+      for (const ev of redis.evalHistory) {
+        expect(ev.numKeys).toBe(1);
+      }
+      for (const cmd of redis.commandHistory) {
+        expect(cmd.keys.length).toBeLessThanOrEqual(1);
+      }
+    });
   });
 
   describe("interrupted refresh rotation recovery & leased pending claims", () => {
@@ -1091,34 +1153,286 @@ describe("RedisTokenStore — cluster-mode CROSSSLOT safety & concurrency races"
       expect(await store.getTokenRecord(rWritten.accessToken)).toEqual(rWritten);
       expect(await store.getRefreshIndex(rWritten.refreshToken)).toBe(rWritten.accessToken);
 
-      // Partial crash case: ONLY token:{new} exists (no refresh:{new}) — still must NOT mint a second successor.
-      const rPart1 = makeRecord({ grantId: "g-post-partial", accessToken: "acc-p1", refreshToken: "ref-p1" });
-      const rPartWritten = makeRecord({ grantId: "g-post-partial", accessToken: "acc-p2", refreshToken: "ref-p2" });
-      const rPartDup = makeRecord({ grantId: "g-post-partial", accessToken: "acc-p3", refreshToken: "ref-p3" });
-      await store.setTokenRecord(rPart1.accessToken, rPart1, 86400);
-      await store.setTokenRecord(rPartWritten.accessToken, rPartWritten, 86400);
+      for (const ev of redis.evalHistory) {
+        expect(ev.numKeys).toBe(1);
+      }
+    });
+
+    it("deletes orphaned token:{newAccess} (and vcache) and recovers cleanly on retry after lease expiry when crashed between token:{newAccess} and refresh:{newRefresh}", async () => {
+      // 1. Direct store recovery (both via getRefreshIndex + rotateGrantAtomically and direct rotateGrantAtomically).
+      const r1 = makeRecord({ grantId: "g-mid-crash", accessToken: "acc-mc1", refreshToken: "ref-mc1" });
+      const rOrphan = makeRecord({ grantId: "g-mid-crash", accessToken: "acc-mc-orphan", refreshToken: "ref-mc-orphan" });
+      const rRecovered = makeRecord({ grantId: "g-mid-crash", accessToken: "acc-mc-ok", refreshToken: "ref-mc-ok" });
+      await store.setTokenRecord(r1.accessToken, r1, 86400);
+      await store.setTokenRecord(rOrphan.accessToken, rOrphan, 86400);
+      await store.setValidationCache(rOrphan.accessToken, Math.floor(Date.now() / 1000), 30);
+      // Note: refresh:{rOrphan.refreshToken} was NEVER written (simulated crash between the two SETs).
       await redis.set(
-        `elnora:mcp:refresh:${rPart1.refreshToken}`,
+        `elnora:mcp:refresh:${r1.refreshToken}`,
         JSON.stringify({
           pending: true,
-          claimId: "claim-written-partial",
-          oldAccessToken: rPart1.accessToken,
-          newAccessToken: rPartWritten.accessToken,
+          claimId: "claim-crashed-between-writes",
+          oldAccessToken: r1.accessToken,
+          newAccessToken: rOrphan.accessToken,
+          newRefreshToken: rOrphan.refreshToken,
+          grantId: "g-mid-crash",
+          clientId: r1.clientId,
           leaseUntil: Date.now() - 1000,
         }),
         "EX",
         86400,
       );
 
-      expect(await store.getRefreshIndex(rPart1.refreshToken)).toBeUndefined();
-      expect(
-        await store.rotateGrantAtomically(rPart1.accessToken, rPart1.refreshToken, "g-post-partial", rPartDup, 86400),
-      ).toBe(false);
-      expect(await store.getTokenRecord(rPartDup.accessToken)).toBeUndefined();
-      expect(await store.getRefreshIndex(rPartDup.refreshToken)).toBeUndefined();
+      // getRefreshIndex deletes orphaned token:{newAccess} + vcache and returns oldAccessToken for reclaim.
+      expect(await store.getRefreshIndex(r1.refreshToken)).toBe(r1.accessToken);
+      expect(await store.getTokenRecord(rOrphan.accessToken)).toBeUndefined();
+      expect(await store.getValidationCache(rOrphan.accessToken)).toBeUndefined();
+
+      // rotateGrantAtomically reclaims the expired pending claim via expectedExpiredClaimId CAS.
+      expect(await store.rotateGrantAtomically(r1.accessToken, r1.refreshToken, "g-mid-crash", rRecovered, 86400)).toBe(
+        true,
+      );
+      expect(await store.getTokenRecord(rRecovered.accessToken)).toEqual(rRecovered);
+      expect(await store.getRefreshIndex(rRecovered.refreshToken)).toBe(rRecovered.accessToken);
+      expect(await store.getRefreshIndex(r1.refreshToken)).toBeUndefined();
+      expect(await store.getTokenRecord(r1.accessToken)).toBeUndefined();
+
+      // 2. Direct rotateGrantAtomically (without prior getRefreshIndex) also deletes the orphan & recovers,
+      // even when the pending claim omits optional newRefreshToken (resolved from token record).
+      const r2 = makeRecord({ grantId: "g-mid-crash-2", accessToken: "acc-mc2", refreshToken: "ref-mc2" });
+      const rOrphan2 = makeRecord({ grantId: "g-mid-crash-2", accessToken: "acc-mc-orphan2", refreshToken: "ref-mc-orphan2" });
+      const rRetryA = makeRecord({ grantId: "g-mid-crash-2", accessToken: "acc-mc-a", refreshToken: "ref-mc-a" });
+      const rRetryB = makeRecord({ grantId: "g-mid-crash-2", accessToken: "acc-mc-b", refreshToken: "ref-mc-b" });
+      await store.setTokenRecord(r2.accessToken, r2, 86400);
+      await store.setTokenRecord(rOrphan2.accessToken, rOrphan2, 86400);
+      await store.setValidationCache(rOrphan2.accessToken, Math.floor(Date.now() / 1000), 30);
+      await redis.set(
+        `elnora:mcp:refresh:${r2.refreshToken}`,
+        JSON.stringify({
+          pending: true,
+          claimId: "claim-crashed-between-writes-2",
+          oldAccessToken: r2.accessToken,
+          newAccessToken: rOrphan2.accessToken,
+          leaseUntil: Date.now() - 1000,
+        }),
+        "EX",
+        86400,
+      );
+
+      // Two racing retries after lease expiry yield strictly one winner and purge the orphan.
+      const [resA, resB] = await Promise.all([
+        store.rotateGrantAtomically(r2.accessToken, r2.refreshToken, "g-mid-crash-2", rRetryA, 86400),
+        store.rotateGrantAtomically(r2.accessToken, r2.refreshToken, "g-mid-crash-2", rRetryB, 86400),
+      ]);
+      expect([resA, resB].filter(Boolean)).toHaveLength(1);
+      const winner = resA ? rRetryA : rRetryB;
+      const loser = resA ? rRetryB : rRetryA;
+      expect(await store.getTokenRecord(rOrphan2.accessToken)).toBeUndefined();
+      expect(await store.getValidationCache(rOrphan2.accessToken)).toBeUndefined();
+      expect(await store.getTokenRecord(winner.accessToken)).toEqual(winner);
+      expect(await store.getRefreshIndex(winner.refreshToken)).toBe(winner.accessToken);
+      expect(await store.getTokenRecord(loser.accessToken)).toBeUndefined();
+      expect(await store.getRefreshIndex(loser.refreshToken)).toBeUndefined();
 
       for (const ev of redis.evalHistory) {
         expect(ev.numKeys).toBe(1);
+      }
+      for (const cmd of redis.commandHistory) {
+        expect(cmd.keys.length).toBeLessThanOrEqual(1);
+      }
+    });
+
+    it("stale-lease fencing: slow worker A whose lease expired and was reclaimed by worker B fails closed at every write fence, leaving worker B intact and zero keys from worker A", async () => {
+      const baseNow = Date.now();
+      let currentNow = baseNow;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => currentNow);
+
+      try {
+        // Case 1: Worker A stalls right after CLAIM_REFRESH_INDEX_LUA (before pre-token fence).
+        // Worker B reclaims and succeeds; when Worker A resumes, pre-token fence aborts WITHOUT writing token:{at-A}.
+        {
+          const rOld = makeRecord({ grantId: "g-fence-1", accessToken: "at-old-1", refreshToken: "rt-old-1" });
+          const rA = makeRecord({ grantId: "g-fence-1", accessToken: "at-A-1", refreshToken: "rt-A-1" });
+          const rB = makeRecord({ grantId: "g-fence-1", accessToken: "at-B-1", refreshToken: "rt-B-1" });
+          await store.setTokenRecord(rOld.accessToken, rOld, 86400);
+          await store.setRefreshIndex(rOld.refreshToken, rOld.accessToken, 86400);
+
+          let releaseA!: () => void;
+          const aStalled = new Promise<void>((resolve) => {
+            redis.onAfter(
+              (e) => e.command === "EVAL" && e.keys[0] === "elnora:mcp:refresh:rt-old-1",
+              async () => {
+                resolve();
+                await new Promise<void>((r) => {
+                  releaseA = r;
+                });
+              },
+              true,
+            );
+          });
+
+          const workerA = store.rotateGrantAtomically(rOld.accessToken, rOld.refreshToken, "g-fence-1", rA, 86400);
+          await aStalled;
+
+          currentNow = baseNow + 15_001;
+          expect(await store.rotateGrantAtomically(rOld.accessToken, rOld.refreshToken, "g-fence-1", rB, 86400)).toBe(
+            true,
+          );
+
+          const cmdsBeforeResume = redis.commandHistory.length;
+          releaseA();
+          expect(await workerA).toBe(false);
+
+          // Pre-token fence prevented Worker A from ever issuing SET token:{at-A-1} or SET refresh:{rt-A-1}.
+          const aCmdsAfter = redis.commandHistory.slice(cmdsBeforeResume);
+          expect(aCmdsAfter.some((c) => c.command === "SET" && c.keys[0] === "elnora:mcp:token:at-A-1")).toBe(false);
+          expect(aCmdsAfter.some((c) => c.command === "SET" && c.keys[0] === "elnora:mcp:refresh:rt-A-1")).toBe(false);
+          expect(await store.getTokenRecord(rA.accessToken)).toBeUndefined();
+          expect(await store.getRefreshIndex(rA.refreshToken)).toBeUndefined();
+          expect(await store.getTokenRecord(rB.accessToken)).toEqual(rB);
+          expect(await store.getRefreshIndex(rB.refreshToken)).toBe(rB.accessToken);
+        }
+
+        // Case 2: Worker A passes pre-token fence, writes token:{at-A-2}, then stalls before pre-refresh fence.
+        // Lease expires; Worker B reclaims (deleting orphaned token:{at-A-2}) and succeeds; Worker A resumes ->
+        // pre-refresh fence aborts WITHOUT writing refresh:{rt-A-2} and leaves Worker B + lineage intact.
+        {
+          currentNow = baseNow + 30_000;
+          const rOld = makeRecord({ grantId: "g-fence-2", accessToken: "at-old-2", refreshToken: "rt-old-2" });
+          const rA = makeRecord({ grantId: "g-fence-2", accessToken: "at-A-2", refreshToken: "rt-A-2" });
+          const rB = makeRecord({ grantId: "g-fence-2", accessToken: "at-B-2", refreshToken: "rt-B-2" });
+          await store.setTokenRecord(rOld.accessToken, rOld, 86400);
+          await store.setRefreshIndex(rOld.refreshToken, rOld.accessToken, 86400);
+
+          let releaseA!: () => void;
+          const aStalled = new Promise<void>((resolve) => {
+            redis.onAfter(
+              (e) => e.command === "SET" && e.keys[0] === "elnora:mcp:token:at-A-2",
+              async () => {
+                resolve();
+                await new Promise<void>((r) => {
+                  releaseA = r;
+                });
+              },
+              true,
+            );
+          });
+
+          const workerA = store.rotateGrantAtomically(rOld.accessToken, rOld.refreshToken, "g-fence-2", rA, 86400);
+          await aStalled;
+
+          currentNow = baseNow + 45_001;
+          expect(await store.rotateGrantAtomically(rOld.accessToken, rOld.refreshToken, "g-fence-2", rB, 86400)).toBe(
+            true,
+          );
+
+          const cmdsBeforeResume = redis.commandHistory.length;
+          releaseA();
+          expect(await workerA).toBe(false);
+
+          // Pre-refresh fence prevented Worker A from ever writing refresh:{rt-A-2}.
+          const aCmdsAfter = redis.commandHistory.slice(cmdsBeforeResume);
+          expect(aCmdsAfter.some((c) => c.command === "SET" && c.keys[0] === "elnora:mcp:refresh:rt-A-2")).toBe(false);
+          expect(await store.getTokenRecord(rA.accessToken)).toBeUndefined();
+          expect(await store.getRefreshIndex(rA.refreshToken)).toBeUndefined();
+          expect(await store.getTokenRecord(rB.accessToken)).toEqual(rB);
+          expect(await store.getRefreshIndex(rB.refreshToken)).toBe(rB.accessToken);
+        }
+
+        // Case 3: Worker A passes BOTH fences and stalls right BEFORE SET refresh:{rt-A-3}.
+        // Lease expires; Worker B reclaims (deleting orphaned token:{at-A-3}) and completes rotation + committed lineage.
+        // Worker A wakes up, writes refresh:{rt-A-3}, immediately hits FINALIZE_REFRESH_CLAIM_LUA !== 1,
+        // purges ONLY (at-A-3, rt-A-3), never clobbers Worker B's committed lineage, and leaves Worker B intact.
+        {
+          currentNow = baseNow + 60_000;
+          const rOld = makeRecord({ grantId: "g-fence-3", accessToken: "at-old-3", refreshToken: "rt-old-3" });
+          const rA = makeRecord({ grantId: "g-fence-3", accessToken: "at-A-3", refreshToken: "rt-A-3" });
+          const rB = makeRecord({ grantId: "g-fence-3", accessToken: "at-B-3", refreshToken: "rt-B-3" });
+          await store.setTokenRecord(rOld.accessToken, rOld, 86400);
+          await store.setRefreshIndex(rOld.refreshToken, rOld.accessToken, 86400);
+
+          let releaseA!: () => void;
+          const aStalled = new Promise<void>((resolve) => {
+            redis.onBefore(
+              (e) => e.command === "SET" && e.keys[0] === "elnora:mcp:refresh:rt-A-3",
+              async () => {
+                resolve();
+                await new Promise<void>((r) => {
+                  releaseA = r;
+                });
+              },
+              true,
+            );
+          });
+
+          const workerA = store.rotateGrantAtomically(rOld.accessToken, rOld.refreshToken, "g-fence-3", rA, 86400);
+          await aStalled;
+
+          currentNow = baseNow + 75_001;
+          expect(await store.rotateGrantAtomically(rOld.accessToken, rOld.refreshToken, "g-fence-3", rB, 86400)).toBe(
+            true,
+          );
+          expect(await store.getTokenRecord(rB.accessToken)).toEqual(rB);
+          expect(await store.getRefreshIndex(rB.refreshToken)).toBe(rB.accessToken);
+
+          releaseA();
+          expect(await workerA).toBe(false);
+
+          // ZERO active keys from Worker A; Worker B's (at-B-3, rt-B-3) are 100% intact.
+          expect(await store.getTokenRecord(rA.accessToken)).toBeUndefined();
+          expect(await store.getRefreshIndex(rA.refreshToken)).toBeUndefined();
+          expect(await store.getTokenRecord(rB.accessToken)).toEqual(rB);
+          expect(await store.getRefreshIndex(rB.refreshToken)).toBe(rB.accessToken);
+
+          // Worker A did NOT clobber Worker B's committed lineage: revoking rt-old-3 still eagerly purges Worker B.
+          expect(await store.revokeTokenAtomically(rOld.refreshToken, rOld.clientId, 86400)).toBe("refresh");
+          expect(await store.isGrantRevoked("g-fence-3")).toBe(true);
+          expect(await store.getTokenRecord(rB.accessToken)).toBeUndefined();
+          expect(await store.getRefreshIndex(rB.refreshToken)).toBeUndefined();
+        }
+
+        // Case 4: Worker A stalls after SET refresh:{rt-A-4}, lease expires before FINALIZE_REFRESH_CLAIM_LUA
+        // with NO reclaiming worker yet: FINALIZE_REFRESH_CLAIM_LUA rejects expired lease, Worker A purges
+        // ONLY (at-A-4, rt-A-4), keeps oldAccessToken untouched, and a retry cleanly recovers.
+        {
+          currentNow = baseNow + 90_000;
+          const rOld = makeRecord({ grantId: "g-fence-4", accessToken: "at-old-4", refreshToken: "rt-old-4" });
+          const rA = makeRecord({ grantId: "g-fence-4", accessToken: "at-A-4", refreshToken: "rt-A-4" });
+          const rRetry = makeRecord({ grantId: "g-fence-4", accessToken: "at-retry-4", refreshToken: "rt-retry-4" });
+          await store.setTokenRecord(rOld.accessToken, rOld, 86400);
+          await store.setRefreshIndex(rOld.refreshToken, rOld.accessToken, 86400);
+
+          redis.onAfter(
+            (e) => e.command === "SET" && e.keys[0] === "elnora:mcp:refresh:rt-A-4",
+            () => {
+              currentNow = baseNow + 105_001;
+            },
+            true,
+          );
+
+          expect(await store.rotateGrantAtomically(rOld.accessToken, rOld.refreshToken, "g-fence-4", rA, 86400)).toBe(
+            false,
+          );
+          expect(await store.getTokenRecord(rA.accessToken)).toBeUndefined();
+          expect(await store.getRefreshIndex(rA.refreshToken)).toBeUndefined();
+          expect(await store.getTokenRecord(rOld.accessToken)).toEqual(rOld);
+
+          // Retry reclaims cleanly and succeeds.
+          expect(
+            await store.rotateGrantAtomically(rOld.accessToken, rOld.refreshToken, "g-fence-4", rRetry, 86400),
+          ).toBe(true);
+          expect(await store.getTokenRecord(rRetry.accessToken)).toEqual(rRetry);
+          expect(await store.getRefreshIndex(rRetry.refreshToken)).toBe(rRetry.accessToken);
+        }
+
+        for (const ev of redis.evalHistory) {
+          expect(ev.numKeys).toBe(1);
+        }
+        for (const cmd of redis.commandHistory) {
+          expect(cmd.keys.length).toBeLessThanOrEqual(1);
+        }
+      } finally {
+        nowSpy.mockRestore();
       }
     });
 

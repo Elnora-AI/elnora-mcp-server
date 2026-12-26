@@ -532,7 +532,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     // authoritative for whether the session is still alive, and the new platform token outlives the new
     // access token, so requests never reach the platform with an expired token.
     if (!record.platformRefreshToken) {
-      await this.deleteGrant(accessTokenKey, refreshToken);
+      await this.revokeRejectedGrant(accessTokenKey, refreshToken, grantId, client.client_id);
       logAuthEvent("refresh_platform_token_revoked", client.client_id, { path: "refresh", reason: "no_platform_refresh_token" });
       throw new InvalidGrantError("Refresh token is no longer valid");
     }
@@ -549,7 +549,13 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
         logAuthEvent("platform_token_renewed_concurrently", client.client_id, { path: "refresh" });
         throw new ServerError("Platform token refresh unavailable, please retry");
       }
-      await this.deleteGrant(accessTokenKey, refreshToken);
+      await this.revokeRejectedGrant(
+        accessTokenKey,
+        refreshToken,
+        grantId,
+        client.client_id,
+        record.platformRefreshToken,
+      );
       logAuthEvent("refresh_platform_token_revoked", client.client_id, { path: "refresh", reason: renewal.reason });
       throw new InvalidGrantError("Refresh token is no longer valid");
     }
@@ -931,7 +937,13 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
         return this.buildAuthInfo(token, current);
       }
     }
-    await this.deleteGrant(token, record.refreshToken);
+    await this.revokeRejectedGrant(
+      token,
+      record.refreshToken,
+      grantId,
+      record.clientId,
+      record.platformRefreshToken,
+    );
     logAuthEvent("refresh_platform_token_revoked", record.clientId, { path: "in_place" });
     throw new InvalidTokenError("Underlying platform token revoked");
   }
@@ -1007,6 +1019,35 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     await this.store.deleteRefreshIndex(refreshToken);
     await this.store.deleteTokenRecord(accessToken);
     await this.store.deleteValidationCache(accessToken);
+  }
+
+  /**
+   * Tombstone and atomically revoke a grant after permanent upstream refresh rejection (or an
+   * unrenewable grant without a platform refresh token). Only tombstones the shared grant family
+   * when this exact token record is still the live unrotated grant (so a losing concurrent refresh
+   * whose single-use platform token was already consumed by a winning rotation never tombstones
+   * the winner's replacement grant).
+   */
+  private async revokeRejectedGrant(
+    accessToken: string,
+    refreshToken: string,
+    grantId: string,
+    clientId: string,
+    presentedPlatformRefreshToken?: string,
+  ): Promise<void> {
+    const currentRecord = await this.store.getTokenRecord(accessToken);
+    const stillSameLiveGrant =
+      currentRecord !== undefined &&
+      (presentedPlatformRefreshToken === undefined ||
+        currentRecord.platformRefreshToken === presentedPlatformRefreshToken);
+
+    if (!stillSameLiveGrant) {
+      return;
+    }
+
+    await this.store.markGrantRevoked(grantId, REFRESH_TOKEN_TTL_SECONDS);
+    await this.store.revokeTokenAtomically(accessToken, clientId, REFRESH_TOKEN_TTL_SECONDS);
+    await this.deleteGrant(accessToken, refreshToken);
   }
 
   /** Whether the exact grant being refreshed is still live and unrevoked in the shared store. */

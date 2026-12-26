@@ -196,13 +196,52 @@ describe("refresh when the platform refuses the platform refresh token", () => {
     await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(InvalidGrantError);
   });
 
-  it("returns invalid_grant for a grant that holds no platform refresh token", async () => {
+  it("returns invalid_grant for a grant that holds no platform refresh token and tombstones its grantId", async () => {
     const { client, tokens } = await signIn();
     const record = (await store.getTokenRecord(tokens.access_token))!;
+    const grantId = record.grantId!;
     await store.setTokenRecord(tokens.access_token, { ...record, platformRefreshToken: undefined }, 3600);
 
     await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(InvalidGrantError);
     expect(await grantExists(tokens.access_token, tokens.refresh_token!)).toBe(false);
+    expect(await store.isGrantRevoked(grantId)).toBe(true);
+  });
+
+  it("tombstones grantId on upstream 400 invalid_grant rejection so no concurrent rotation or access token survives", async () => {
+    // 1. exchangeRefreshToken path
+    const { client, tokens } = await signIn();
+    const record = (await store.getTokenRecord(tokens.access_token))!;
+    const grantId = record.grantId!;
+    platform.failNext(rejectedRefresh("Refresh token has been revoked."));
+
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(InvalidGrantError);
+    expect(await store.isGrantRevoked(grantId)).toBe(true);
+    expect(await grantExists(tokens.access_token, tokens.refresh_token!)).toBe(false);
+    expect(
+      await store.rotateGrantAtomically(
+        tokens.access_token,
+        tokens.refresh_token!,
+        grantId,
+        { ...record, accessToken: "concurrent-at", refreshToken: "concurrent-rt" },
+        3600,
+      ),
+    ).toBe(false);
+    expect(await store.getTokenRecord("concurrent-at")).toBeUndefined();
+
+    // 2. in-place renewal (verifyAccessToken) path
+    const second = await signIn();
+    const secondRecord = (await store.getTokenRecord(second.tokens.access_token))!;
+    const secondGrantId = secondRecord.grantId!;
+    platform.expireAccessTokens();
+    platform.intercept((proceed) => proceed()); // validation returns valid:false
+    platform.failNext(rejectedRefresh("Access to this organization has ended."));
+
+    await expect(provider.verifyAccessToken(second.tokens.access_token)).rejects.toBeInstanceOf(InvalidTokenError);
+    expect(await store.isGrantRevoked(secondGrantId)).toBe(true);
+    expect(await grantExists(second.tokens.access_token, second.tokens.refresh_token!)).toBe(false);
+    await expect(
+      provider.exchangeRefreshToken(second.client, second.tokens.refresh_token!),
+    ).rejects.toBeInstanceOf(InvalidGrantError);
   });
 });
 
