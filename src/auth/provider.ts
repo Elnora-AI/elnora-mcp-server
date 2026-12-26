@@ -9,7 +9,7 @@ import {
   OAuthTokenRevocationRequest,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
-import { InvalidGrantError, InvalidScopeError, InvalidTokenError, ServerError, TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { InvalidGrantError, InvalidScopeError, InvalidTokenError, OAuthError, ServerError, TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { TokenStore } from "./token-store.js";
 import { ElnoraConfig, TokenRecord, TokenValidation, AuthorizationSession } from "../types.js";
 import { logAuthEvent } from "../middleware/tool-logging.js";
@@ -450,17 +450,23 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     scopes?: string[],
     resource?: URL,
   ): Promise<OAuthTokens> {
-    // One refresh of a token at a time: a second one would spend the platform refresh token the first hands out.
-    const lockId = await this.store.lockRefresh(refreshToken, REFRESH_LOCK_SECONDS);
-    if (!lockId) {
-      logAuthEvent("refresh_already_in_progress", client.client_id);
-      // Not a ServerError: the MCP client library answers that one with a new browser sign-in.
-      throw new TemporarilyUnavailableError("Token refresh already in progress, please retry");
-    }
+    let lockId: string | null = null;
     try {
+      // One refresh of a token at a time: a second one would spend the platform refresh token the first hands out.
+      lockId = await this.store.lockRefresh(refreshToken, REFRESH_LOCK_SECONDS);
+      if (!lockId) {
+        logAuthEvent("refresh_already_in_progress", client.client_id);
+        // Not a ServerError: the MCP client library answers that one with a new browser sign-in.
+        throw new TemporarilyUnavailableError("Token refresh already in progress, please retry");
+      }
       return await this.refreshGrant(client, refreshToken, scopes, resource);
+    } catch (error) {
+      if (error instanceof OAuthError) throw error;
+      // The store failed, which says nothing about the grant.
+      logAuthEvent("refresh_store_unavailable", client.client_id, { error: safeErrorMessage(error) });
+      throw new TemporarilyUnavailableError("Token refresh unavailable, please retry");
     } finally {
-      await this.store.unlockRefresh(refreshToken, lockId).catch(() => undefined);
+      if (lockId) await this.store.unlockRefresh(refreshToken, lockId).catch(() => undefined);
     }
   }
 
@@ -472,6 +478,10 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
   ): Promise<OAuthTokens> {
     const accessTokenKey = await this.store.getRefreshIndex(refreshToken);
     if (!accessTokenKey) {
+      if (await this.store.isRefreshPending(refreshToken)) {
+        logAuthEvent("refresh_already_in_progress", client.client_id);
+        throw new TemporarilyUnavailableError("Token refresh already in progress, please retry");
+      }
       logAuthEvent("refresh_token_rejected", client.client_id, { reason: "unknown_refresh_token" });
       throw new InvalidGrantError("Invalid refresh token");
     }

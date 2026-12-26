@@ -13,7 +13,8 @@ import { httpError, networkError, rejectedRefresh } from "../helpers/fake-platfo
  * POST /token error responses (RFC 6749 §5.2). A refresh token or authorization code that is unknown,
  * revoked, or bound to another client is the client's problem, not the server's: it must be a 400 with
  * error=invalid_grant, so an MCP client discards its tokens and re-authorizes instead of retrying a dead
- * grant against a 500. Only a transient platform outage stays a 500 (server_error), which is retryable.
+ * grant against a 500. A transient platform or store outage during a refresh is a 503 (temporarily_unavailable):
+ * the MCP client library keeps its tokens on that one, and opens a new browser sign-in on a 500 (server_error).
  */
 const config: ElnoraConfig = {
   apiUrl: "https://api.example.com",
@@ -36,12 +37,13 @@ const CODE_CHALLENGE = crypto.createHash("sha256").update(CODE_VERIFIER).digest(
 let server: Server;
 let baseUrl: string;
 let store: InMemoryTokenStore;
+let clientsStore: InMemoryClientsStore;
 let clientId: string;
 let clientSecret: string;
 
 beforeAll(async () => {
   store = new InMemoryTokenStore();
-  const clientsStore = new InMemoryClientsStore(false);
+  clientsStore = new InMemoryClientsStore(false);
   const registered = await clientsStore.registerClient!({ redirect_uris: [REDIRECT], client_name: "CLI Test" });
   clientId = registered.client_id;
   clientSecret = registered.client_secret!;
@@ -86,13 +88,13 @@ const platformRenewal = {
   data: { access_token: "renewed-platform-token", refresh_token: "renewed-platform-refresh-token", expires_in: 3600 },
 };
 
-async function postToken(params: Record<string, string>): Promise<{ status: number; body: Record<string, unknown> }> {
+async function postToken(params: Record<string, string>): Promise<{ status: number; body: Record<string, unknown>; retryAfter: string | null }> {
   const res = await fetch(`${baseUrl}/token`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ client_id: clientId, client_secret: clientSecret, ...params }),
   });
-  return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+  return { status: res.status, body: (await res.json()) as Record<string, unknown>, retryAfter: res.headers.get("retry-after") };
 }
 
 /** Seed a token record + refresh index exactly as issueTokens() writes them; returns the refresh token. */
@@ -210,7 +212,7 @@ describe("POST /token — refresh_token grant errors", () => {
     platformPost.mockRejectedValueOnce(new Error("ECONNREFUSED"));
 
     const outage = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken });
-    expect({ status: outage.status, error: outage.body.error }).toEqual({ status: 400, error: "temporarily_unavailable" });
+    expect({ status: outage.status, error: outage.body.error }).toEqual({ status: 503, error: "temporarily_unavailable" });
 
     platformPost.mockResolvedValueOnce(platformRenewal);
     const retry = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken });
@@ -223,11 +225,30 @@ describe("POST /token — refresh_token grant errors", () => {
     platformPost.mockRejectedValueOnce(httpError(401));
 
     const refused = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken });
-    expect({ status: refused.status, error: refused.body.error }).toEqual({ status: 400, error: "temporarily_unavailable" });
+    expect({ status: refused.status, error: refused.body.error }).toEqual({ status: 503, error: "temporarily_unavailable" });
 
     platformPost.mockResolvedValueOnce(platformRenewal);
     const retry = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken });
     expect(retry.status).toBe(200);
+  });
+
+  it.each([
+    ["the client", () => vi.spyOn(clientsStore, "getClient")],
+    ["the refresh token", () => vi.spyOn(store, "lockRefresh")],
+  ])("answers a store outage while looking up %s with a retryable 503, and the same refresh token works afterwards", async (_what, lookup) => {
+    const refreshToken = await seedRefreshToken();
+    lookup().mockRejectedValueOnce(new Error("Connection is closed."));
+
+    const outage = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken });
+    expect({ status: outage.status, error: outage.body.error, retryAfter: outage.retryAfter }).toEqual({
+      status: 503,
+      error: "temporarily_unavailable",
+      retryAfter: "5",
+    });
+
+    platformPost.mockResolvedValueOnce(platformRenewal);
+    const retry = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken });
+    expect({ status: retry.status, retryAfter: retry.retryAfter }).toEqual({ status: 200, retryAfter: null });
   });
 
   it.each([
@@ -239,7 +260,7 @@ describe("POST /token — refresh_token grant errors", () => {
     platformPost.mockRejectedValueOnce(error);
 
     const refused = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken });
-    expect({ status: refused.status, error: refused.body.error }).toEqual({ status: 400, error: "temporarily_unavailable" });
+    expect({ status: refused.status, error: refused.body.error }).toEqual({ status: 503, error: "temporarily_unavailable" });
 
     platformPost.mockResolvedValueOnce(platformRenewal);
     const retry = await postToken({ grant_type: "refresh_token", refresh_token: refreshToken });

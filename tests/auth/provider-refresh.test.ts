@@ -374,7 +374,7 @@ describe("refresh when the platform cannot renew right now", () => {
       throw new Error("store unavailable");
     }).mockImplementation(setRefreshIndex);
 
-    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow("store unavailable");
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(TemporarilyUnavailableError);
     const kept = (await store.getTokenRecord(tokens.access_token))!;
     expect([kept.platformToken, kept.platformRefreshToken]).toEqual(["platform-access-2", "platform-refresh-2"]);
     later(5 * 60 * 1000);
@@ -489,7 +489,7 @@ describe("concurrent use of one grant", () => {
       return response;
     });
 
-    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow("store unavailable");
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(TemporarilyUnavailableError);
     await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).resolves.toBeDefined();
   });
 

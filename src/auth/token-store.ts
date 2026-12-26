@@ -33,6 +33,8 @@ export interface TokenStore {
   // --- Refresh token index (refreshToken → accessToken mapping) ---
   /** The access token of the grant; undefined also while another request is rotating it. */
   getRefreshIndex(refreshToken: string): Promise<string | undefined>;
+  /** Whether a rotation (also an interrupted one) holds this refresh token: its grant is alive, so a retry can succeed. */
+  isRefreshPending(refreshToken: string): Promise<boolean>;
   setRefreshIndex(refreshToken: string, accessToken: string, ttlSeconds: number): Promise<void>;
   deleteRefreshIndex(refreshToken: string): Promise<void>;
   /** Reserve a refresh token for one refresh at a time; returns a lock owner token, or null while held. */

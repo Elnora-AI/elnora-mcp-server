@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
 import { Redis } from "ioredis";
 import { RedisTokenStore, type RedisClientLike } from "../../src/auth/redis-token-store.js";
 import type { AuthorizationSession, TokenRecord } from "../../src/types.js";
@@ -75,6 +75,189 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
       await expect(new RedisTokenStore(racing).rotateGrantAtomically("old-a", "old-r", "g", next, 60)).resolves.toBe(false);
       expect(await cleanupRedis.get(`${TEST_PREFIX}refresh:old-r`)).toBe(theirs);
       expect(await cleanupRedis.exists(`${TEST_PREFIX}token:new-a`)).toBe(0);
+    });
+  });
+
+  describe("grant-state and lineage Lua guards", () => {
+    const grantId = "lua-guards";
+    const grantKey = `${TEST_PREFIX}grant-state:${grantId}`;
+    const ttl = 60;
+    const oldRecord = { ...mockTokenRecord, grantId, accessToken: "lua-old-a", refreshToken: "lua-old-r" };
+    const nextRecord = { ...oldRecord, accessToken: "lua-next-a", refreshToken: "lua-next-r" };
+
+    async function seedRotation() {
+      await store.setTokenRecord(oldRecord.accessToken, oldRecord, ttl);
+      await store.setRefreshIndex(oldRecord.refreshToken, oldRecord.accessToken, ttl);
+    }
+
+    function rotate(using = store) {
+      return using.rotateGrantAtomically(oldRecord.accessToken, oldRecord.refreshToken, grantId, nextRecord, ttl);
+    }
+
+    function beforeEval(name: string, setup: (key: string, argv: string[]) => Promise<unknown>) {
+      const client = new Proxy(cleanupRedis, {
+        get: (target, key) => key !== "call" ? Reflect.get(target, key, target).bind(target)
+          : async (command: string, ...args: string[]) => {
+            if (command === "EVAL" && args[0].startsWith(`\n-- ${name}\n`)) {
+              await setup(args[2], args.slice(3));
+            }
+            return target.call(command, ...args);
+          },
+      }) as RedisClientLike;
+      return new RedisTokenStore(client);
+    }
+
+    it.each([
+      ["a live rotation claim", { currentAccessToken: oldRecord.accessToken, activeClaimId: "other" }],
+      ["a different current access token", { currentAccessToken: nextRecord.accessToken }],
+    ] as const)("refuses conditional revocation with %s", async (_reason, state) => {
+      const now = Date.now();
+      const protectedState = "activeClaimId" in state ? { ...state, activeClaimExpiresAt: now + 30_000 } : state;
+      const raw = JSON.stringify(protectedState);
+      await cleanupRedis.set(grantKey, raw, "EX", ttl);
+
+      await expect(store.markGrantRevokedIfUnrotated(grantId, oldRecord.accessToken, ttl, now)).resolves.toBe(false);
+      expect(await cleanupRedis.get(grantKey)).toBe(raw);
+    });
+
+    it.each([
+      ["a revoked grant", { revoked: true }],
+      ["a different current access token", { currentAccessToken: nextRecord.accessToken }],
+      ["another live claim", { currentAccessToken: oldRecord.accessToken, activeClaimId: "other" }],
+    ] as const)("refuses a rotation claim with %s", async (_reason, state) => {
+      await seedRotation();
+      let raw: string | undefined;
+      const racing = beforeEval("claim_grant_state", (key, argv) => {
+        const protectedState = "activeClaimId" in state
+          ? { ...state, activeClaimExpiresAt: Number(argv[4]) + 30_000 }
+          : state;
+        raw = JSON.stringify(protectedState);
+        return cleanupRedis.set(key, raw, "EX", ttl);
+      });
+
+      await expect(rotate(racing)).resolves.toBe(false);
+      expect(raw).toBeDefined();
+      expect(await cleanupRedis.get(grantKey)).toBe(raw);
+      expect(await store.getTokenRecord(nextRecord.accessToken)).toBeUndefined();
+    });
+
+    it.each([
+      ["the grant is revoked", { revoked: true }],
+      ["another server took over the claim", { activeClaimId: "other" }],
+    ])("does not commit if %s", async (_reason, change) => {
+      await seedRotation();
+      let raw: string | undefined;
+      const racing = beforeEval("commit_grant_state", async (key) => {
+        const state = JSON.parse((await cleanupRedis.get(key))!);
+        raw = JSON.stringify({ ...state, ...change });
+        await cleanupRedis.set(key, raw, "EX", ttl);
+      });
+
+      await expect(rotate(racing)).resolves.toBe(false);
+      expect(raw).toBeDefined();
+      expect(await cleanupRedis.get(grantKey)).toBe(raw);
+      expect(await store.getTokenRecord(nextRecord.accessToken)).toBeUndefined();
+    });
+
+    it("a claim protects the grant from revocation only until its lease ends", async () => {
+      await seedRotation();
+      const dead = beforeEval("commit_grant_state", () => Promise.reject(new Error("Connection is closed.")));
+      const undo = vi.spyOn(dead as unknown as { releaseGrantStateClaim(): Promise<boolean> }, "releaseGrantStateClaim");
+      undo.mockRejectedValue(new Error("Connection is closed."));
+      await expect(rotate(dead)).rejects.toThrow("Connection is closed.");
+
+      const revoke = (now: number) => store.markGrantRevokedIfUnrotated(grantId, oldRecord.accessToken, ttl, now);
+      expect(await revoke(Date.now())).toBe(false);
+      expect(await revoke(Date.now() + 15_001)).toBe(true);
+    });
+
+    it("saves the renewed platform token's hash also when the first try fails", async () => {
+      await seedRotation();
+      let failures = 0;
+      const flaky = beforeEval("sync_grant_state_on_update", async () => {
+        if (failures++ === 0) throw new Error("Connection is closed.");
+      });
+      const renewed = { ...oldRecord, platformRefreshToken: "renewed-platform-refresh" };
+      expect(await flaky.updateTokenRecordIfExists(oldRecord.accessToken, renewed, ttl)).toBe(true);
+
+      // With a stale hash, the platform's rejection of the renewed token could not end the grant.
+      expect(
+        await store.markGrantRevokedIfUnrotated(grantId, oldRecord.accessToken, ttl, Date.now(), "renewed-platform-refresh"),
+      ).toBe(true);
+    });
+
+    it("advances the grant's current access token on commit", async () => {
+      await seedRotation();
+
+      await expect(rotate()).resolves.toBe(true);
+      expect(JSON.parse((await cleanupRedis.get(grantKey))!)).toMatchObject({
+        currentAccessToken: nextRecord.accessToken,
+      });
+    });
+
+    it("does not overwrite lineage from a newer claim lease", async () => {
+      await seedRotation();
+      const lineageKey = `${TEST_PREFIX}lineage:${oldRecord.accessToken}`;
+      let raw: string | undefined;
+      const racing = beforeEval("set_lineage_for_claim", async (key, argv) => {
+        if (key !== lineageKey) return;
+        raw = JSON.stringify({
+          grantId,
+          clientId: oldRecord.clientId,
+          tokenType: "access",
+          newAccessToken: "newer-a",
+          newRefreshToken: "newer-r",
+          claimId: "newer-claim",
+          claimLeaseUntil: Number(argv[2]) + 30_000,
+        });
+        await cleanupRedis.set(key, raw, "EX", ttl);
+      });
+
+      await expect(rotate(racing)).resolves.toBe(false);
+      expect(raw).toBeDefined();
+      expect(await cleanupRedis.get(lineageKey)).toBe(raw);
+      expect(await store.getTokenRecord(nextRecord.accessToken)).toBeUndefined();
+    });
+
+    it("clears expired claim lineage even when the retry cannot rotate", async () => {
+      await seedRotation();
+      const claimId = "expired-claim";
+      const leaseUntil = Date.now() - 1_000;
+      await cleanupRedis.set(`${TEST_PREFIX}refresh:${oldRecord.refreshToken}`, JSON.stringify({
+        pending: true,
+        claimId,
+        oldAccessToken: oldRecord.accessToken,
+        newAccessToken: "undisclosed-a",
+        newRefreshToken: "undisclosed-r",
+        leaseUntil,
+      }), "EX", ttl);
+      await cleanupRedis.set(grantKey, JSON.stringify({ currentAccessToken: "different-a" }), "EX", ttl);
+      const lineages = [
+        [oldRecord.accessToken, "access"],
+        [oldRecord.refreshToken, "refresh"],
+      ] as const;
+      for (const [token, tokenType] of lineages) {
+        await cleanupRedis.set(`${TEST_PREFIX}lineage:${token}`, JSON.stringify({
+          grantId,
+          clientId: oldRecord.clientId,
+          tokenType,
+          newAccessToken: "undisclosed-a",
+          newRefreshToken: "undisclosed-r",
+          claimId,
+          claimLeaseUntil: leaseUntil,
+        }), "EX", ttl);
+      }
+
+      await expect(rotate()).resolves.toBe(false);
+      for (const [token, tokenType] of lineages) {
+        const key = `${TEST_PREFIX}lineage:${token}`;
+        expect(JSON.parse((await cleanupRedis.get(key))!)).toEqual({
+          grantId,
+          clientId: oldRecord.clientId,
+          tokenType,
+        });
+        expect(await cleanupRedis.pttl(key)).toBeGreaterThan(0);
+      }
     });
   });
 
@@ -210,6 +393,142 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
       expect(rotated).toBe(false);
       expect(await store.getTokenRecord(newRecord.accessToken)).toBeUndefined();
       expect(await store.getRefreshIndex(newRecord.refreshToken)).toBeUndefined();
+    });
+
+    describe("one failed Redis command never strands a sign-in", () => {
+      const grantId = "grant-one-failure";
+      const record = (name: string): TokenRecord => ({
+        ...mockTokenRecord,
+        grantId,
+        accessToken: `of-${name}-acc`,
+        refreshToken: `of-${name}-ref`,
+        platformRefreshToken: "platform-refresh",
+      });
+      const [old, lost, retry, next] = ["old", "lost", "retry", "next"].map(record);
+      const rotate = (using: RedisTokenStore, from: TokenRecord, to: TokenRecord) =>
+        using.rotateGrantAtomically(from.accessToken, from.refreshToken, grantId, to, 3600);
+
+      /** Fails the EVALs that `fails` names. `applied`: Redis ran the script, and only its answer was lost. */
+      function faultingStore(fails: (script: string, count: number) => boolean, applied: boolean): RedisTokenStore {
+        let count = 0;
+        const client = new Proxy(cleanupRedis, {
+          get: (target, key) => {
+            if (key !== "call") return Reflect.get(target, key, target).bind(target);
+            return async (command: string, ...args: string[]) => {
+              if (!fails(args[0], ++count)) return target.call(command, ...args);
+              if (applied) await target.call(command, ...args);
+              throw new Error("Connection is closed.");
+            };
+          },
+        });
+        return new RedisTokenStore(client);
+      }
+
+      beforeEach(async () => {
+        await store.setTokenRecord(old.accessToken, old, 3600);
+        await store.setRefreshIndex(old.refreshToken, old.accessToken, 3600);
+      });
+
+      // The scripts of one rotation: claim refresh, claim grant, 2 x lineage, commit, retire.
+      it.each([1, 2, 3, 4, 5, 6].flatMap((step) => [[step, false], [step, true]] as const))(
+        "script %i fails (applied: %s): the same refresh token works at once, and so does the one after it",
+        async (step, applied) => {
+          await expect(rotate(faultingStore((_script, count) => count === step, applied), old, lost)).rejects.toThrow(
+            "Connection is closed.",
+          );
+          expect(await store.getTokenRecord(lost.accessToken)).toBeUndefined();
+          expect(await store.getRefreshIndex(lost.refreshToken)).toBeUndefined();
+          expect(await store.getRefreshIndex(old.refreshToken)).toBe(old.accessToken);
+
+          expect(await rotate(store, old, retry)).toBe(true);
+          expect(await rotate(store, retry, next)).toBe(true);
+          expect(await store.getRefreshIndex(next.refreshToken)).toBe(next.accessToken);
+        },
+      );
+
+      it.each([...[1, 2, 3, 4, 5].flatMap((step) => [[step, false], [step, true]] as const), [6, false] as const])(
+        "every script from %i on fails (applied: %s): the refresh token waits for the lease, then works",
+        async (step, applied) => {
+          const outage = faultingStore((_script, count) => count >= step, applied);
+          await expect(rotate(outage, old, lost)).rejects.toThrow("Connection is closed.");
+
+          const now = Date.now();
+          const clock = vi.spyOn(Date, "now");
+          try {
+            // Alive all the time: either usable, or pending so that the client is told to retry.
+            const usable = (await store.getRefreshIndex(old.refreshToken)) === old.accessToken;
+            expect(usable || (await store.isRefreshPending(old.refreshToken))).toBe(true);
+            clock.mockReturnValue(now + 15_001);
+            expect(await store.getRefreshIndex(old.refreshToken)).toBe(old.accessToken);
+            expect(await rotate(store, old, retry)).toBe(true);
+            expect(await rotate(store, retry, next)).toBe(true);
+          } finally {
+            clock.mockRestore();
+          }
+          expect(await store.getTokenRecord(lost.accessToken)).toBeUndefined();
+          expect(await store.getRefreshIndex(next.refreshToken)).toBe(next.accessToken);
+        },
+      );
+
+      it("a server dies at any script and the retry fails once at any script: the refresh token still works", async () => {
+        const now = Date.now();
+        const clock = vi.spyOn(Date, "now");
+        const stranded: string[] = [];
+        let retryFailures = 0;
+        try {
+          for (const applied of [false, true]) {
+            // Not the last script with every answer lost from there on: see the next test.
+            for (let dies = 1; dies <= (applied ? 5 : 6); dies++) {
+              for (let fails = 1; fails <= 14; fails++) {
+                const id = `two-${applied}-${dies}-${fails}`;
+                const [a, b, c, d] = ["a", "b", "c", "d"].map((name) => ({ ...record(`${id}-${name}`), grantId: id }));
+                const swap = (using: RedisTokenStore, from: TokenRecord, to: TokenRecord) =>
+                  using.rotateGrantAtomically(from.accessToken, from.refreshToken, id, to, 3600);
+                clock.mockReturnValue(now);
+                await store.setTokenRecord(a.accessToken, a, 3600);
+                await store.setRefreshIndex(a.refreshToken, a.accessToken, 3600);
+                const dead = faultingStore((_script, count) => count >= dies, applied);
+                await expect(swap(dead, a, b)).rejects.toThrow("Connection is closed.");
+
+                clock.mockReturnValue(now + 15_001);
+                const flaky = faultingStore((_script, count) => count === fails, applied);
+                const retried = await flaky
+                  .getRefreshIndex(a.refreshToken)
+                  .then(() => swap(flaky, a, c))
+                  .catch(() => "failed" as const);
+                if (retried === "failed") retryFailures++;
+
+                clock.mockReturnValue(now + 30_002);
+                const from = retried === true ? c : a;
+                const ok = (await store.getRefreshIndex(from.refreshToken)) === from.accessToken && (await swap(store, from, d));
+                if (!ok) stranded.push(`${id} retried=${retried}`);
+              }
+            }
+          }
+        } finally {
+          clock.mockRestore();
+        }
+        expect(stranded).toEqual([]);
+        expect(retryFailures).toBeGreaterThan(50);
+      });
+
+      it("asks for a new sign-in when Redis retired the refresh token and every answer since was lost", async () => {
+        const outage = faultingStore((_script, count) => count >= 6, true);
+        await expect(rotate(outage, old, lost)).rejects.toThrow("Connection is closed.");
+        // Nobody can tell this from a finished rotation. It must fail closed, and not as "retry later" forever.
+        expect(await store.getRefreshIndex(old.refreshToken)).toBeUndefined();
+        expect(await store.isRefreshPending(old.refreshToken)).toBe(false);
+        expect(await store.getTokenRecord(lost.accessToken)).toBeUndefined();
+      });
+
+      it("does not call a revoked or finished refresh token pending", async () => {
+        const outage = faultingStore((_script, count) => count >= 2, false);
+        await expect(rotate(outage, old, lost)).rejects.toThrow("Connection is closed.");
+        expect(await store.isRefreshPending(old.refreshToken)).toBe(true);
+        await store.markGrantRevoked(grantId, 3600);
+        expect(await store.isRefreshPending(old.refreshToken)).toBe(false);
+        expect(await store.isRefreshPending("never-issued")).toBe(false);
+      });
     });
 
     it("restores refresh:{old} with preserved TTL on write failure using real Redis Lua", async () => {

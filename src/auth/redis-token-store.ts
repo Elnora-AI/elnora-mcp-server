@@ -270,9 +270,12 @@ return 1
 `;
 
 /**
- * Single-key CAS Lua script to release an active rotation claim on grant-state:{grantId}.
+ * Single-key CAS Lua script to undo our rotation on grant-state:{grantId}, whether it only claimed the
+ * grant or already committed, so the old access token is the current one again.
  * KEYS[1] = grant-state key
  * ARGV[1] = claimId
+ * ARGV[2] = newAccessToken
+ * ARGV[3] = oldAccessToken
  */
 const RELEASE_GRANT_STATE_CLAIM_LUA = `
 -- release_grant_state_claim
@@ -280,8 +283,13 @@ local raw = redis.call('GET', KEYS[1])
 if not raw then return 0 end
 local ok, state = pcall(cjson.decode, raw)
 if not ok or type(state) ~= 'table' then return 0 end
-if state.revoked == true or state.activeClaimId ~= ARGV[1] then
+local committed = state.lastCommittedClaimId == ARGV[1] and state.currentAccessToken == ARGV[2]
+if state.revoked == true or (state.activeClaimId ~= ARGV[1] and not committed) then
   return 0
+end
+if committed then
+  state.currentAccessToken = ARGV[3]
+  state.lastCommittedClaimId = nil
 end
 state.activeClaimId = nil
 state.activeClaimExpiresAt = nil
@@ -755,8 +763,9 @@ export class RedisTokenStore implements TokenStore {
     }
 
     // Post-write fence + grant-state sync: atomically refuse if revoked while the update ran,
-    // record the renewed platform refresh hash, and release our in-place renewal lease.
-    const synced = await this.redis.call(
+    // record the renewed platform refresh hash, and release our in-place renewal lease. Tried twice: the
+    // record already holds the new platform token, and a stale hash would block a later revocation.
+    const sync = () => this.redis.call(
       "EVAL",
       SYNC_GRANT_STATE_ON_UPDATE_LUA,
       "1",
@@ -766,6 +775,7 @@ export class RedisTokenStore implements TokenStore {
       String(ttlSeconds),
       ownInPlaceClaimId ?? "",
     );
+    const synced = await sync().catch(sync);
     if (Number(synced) !== 1) {
       await Promise.allSettled([
         this.deleteTokenRecord(accessToken),
@@ -803,6 +813,11 @@ export class RedisTokenStore implements TokenStore {
 
     await this.inspectExpiredPendingClaim(refreshToken, pending);
     return pending.oldAccessToken;
+  }
+
+  async isRefreshPending(refreshToken: string): Promise<boolean> {
+    const pending = parsePendingRefreshClaim(await this.redis.get(`${PREFIX_REFRESH}${refreshToken}`));
+    return pending !== undefined && !(pending.grantId && (await this.isGrantRevoked(pending.grantId)));
   }
 
   async setRefreshIndex(refreshToken: string, accessToken: string, ttlSeconds: number): Promise<void> {
@@ -947,13 +962,20 @@ export class RedisTokenStore implements TokenStore {
     return Number(result) === 1;
   }
 
-  private async releaseGrantStateClaim(grantId: string, claimId: string): Promise<boolean> {
+  private async releaseGrantStateClaim(
+    grantId: string,
+    claimId: string,
+    newAccessToken: string,
+    oldAccessToken: string,
+  ): Promise<boolean> {
     const result = await this.redis.call(
       "EVAL",
       RELEASE_GRANT_STATE_CLAIM_LUA,
       "1",
       `${PREFIX_GRANT_STATE}${grantId}`,
       claimId,
+      newAccessToken,
+      oldAccessToken,
     );
     return Number(result) === 1;
   }
@@ -997,13 +1019,14 @@ export class RedisTokenStore implements TokenStore {
   /**
    * Roll back an expired pending rotation claim (Date.now() >= pending.leaseUntil).
    *
-   * Because FINALIZE_REFRESH_CLAIM_LUA deletes refresh:{oldRefreshToken} BEFORE
+   * Because FINALIZE_REFRESH_CLAIM_LUA deletes refresh:{oldRefreshToken} as the last step BEFORE
    * rotateGrantAtomically can ever return true to the caller, whenever an expired pending
    * claim still exists in refresh:{oldRefreshToken}, its replacement tokens (even if both
    * token:{newAccess} and refresh:{newRefresh} were written) were NEVER disclosed to any
    * HTTP client. Always delete any undisclosed replacement keys and clear stale lineage
    * pointers referencing them so a retry cleanly reclaims refresh:{oldRefreshToken} with
-   * zero stranded grants and zero duplicate disclosed successors.
+   * zero stranded grants and zero duplicate disclosed successors. Also undo its claim or commit on
+   * grant-state:{grantId}.
    */
   private async inspectExpiredPendingClaim(
     refreshToken: string,
@@ -1034,6 +1057,15 @@ export class RedisTokenStore implements TokenStore {
       this.clearStaleLineage(pending.oldAccessToken, pending.newAccessToken, pending.claimId),
       this.clearStaleLineage(refreshToken, pending.newAccessToken, pending.claimId),
     ]);
+
+    // Must succeed before anyone claims refresh:{oldRefreshToken}: that overwrites the only record of this
+    // claim, and a commit nobody can undo would refuse the old access token for good.
+    await this.releaseGrantStateClaim(
+      pending.grantId ?? pending.oldAccessToken,
+      pending.claimId,
+      pending.newAccessToken,
+      pending.oldAccessToken,
+    );
 
     return "reclaimable";
   }
@@ -1145,47 +1177,51 @@ export class RedisTokenStore implements TokenStore {
       clientId: newRecord.clientId,
       leaseUntil: claimNowMs + REFRESH_CLAIM_LEASE_MS,
     };
-    const claimed = await this.redis.call(
-      "EVAL",
-      CLAIM_REFRESH_INDEX_LUA,
-      "1",
-      `${PREFIX_REFRESH}${oldRefreshToken}`,
-      oldAccessToken,
-      JSON.stringify(pendingClaim),
-      expectedExpiredClaimId,
-      String(claimNowMs),
-    );
-    if (Number(claimed) !== 1) {
-      return false;
-    }
+    const releaseClaim = () =>
+      this.releaseGrantStateClaim(grantId, claimId, newRecord.accessToken, oldAccessToken);
 
-    // 4b. Atomically record our active claim on grant-state:{grantId} (refusing if revoked or
-    // already rotated), so a losing concurrent refresh cannot tombstone this grant family while
-    // rotation is in flight and a lost-reply finalize can prove exclusive ownership unambiguously.
-    const stateClaimed = await this.claimGrantState(
-      grantId,
-      oldAccessToken,
-      claimId,
-      pendingClaim.leaseUntil,
-      ttlSeconds,
-      claimNowMs,
-      expectedExpiredClaimId,
-    );
-    if (!stateClaimed) {
-      if (await this.isGrantRevoked(grantId)) {
-        await Promise.allSettled([this.finalizeRefreshClaim(oldRefreshToken, claimId)]);
-      } else {
-        await Promise.allSettled([this.restoreRefreshClaim(oldRefreshToken, claimId, oldAccessToken)]);
-      }
-      return false;
-    }
-
-    // 5-8. Verify grant liveness, fence lease ownership before each replacement write, persist
-    // replacement tokens + pre-finalize lineage pointers, and retire the old refresh index.
-    // On any synchronous write error, clean up partial new keys, clear stale lineage, release our
-    // grant-state claim, and CAS-restore refresh:{oldRefreshToken} back to oldAccessToken.
-    let finalized: boolean;
+    // 4-9. Claim, verify grant liveness, fence lease ownership before each replacement write, persist
+    // replacement tokens + pre-finalize lineage pointers, commit, and retire the old refresh index.
+    // Any of these commands can fail after Redis ran it. On an error, clean up partial new keys, clear
+    // stale lineage, undo our claim or commit on grant-state, and CAS-restore refresh:{oldRefreshToken}
+    // back to oldAccessToken.
+    let finalized = false;
     try {
+      const claimed = await this.redis.call(
+        "EVAL",
+        CLAIM_REFRESH_INDEX_LUA,
+        "1",
+        `${PREFIX_REFRESH}${oldRefreshToken}`,
+        oldAccessToken,
+        JSON.stringify(pendingClaim),
+        expectedExpiredClaimId,
+        String(claimNowMs),
+      );
+      if (Number(claimed) !== 1) {
+        return false;
+      }
+
+      // 4b. Atomically record our active claim on grant-state:{grantId} (refusing if revoked or
+      // already rotated), so a losing concurrent refresh cannot tombstone this grant family while
+      // rotation is in flight and a lost-reply finalize can prove exclusive ownership unambiguously.
+      const stateClaimed = await this.claimGrantState(
+        grantId,
+        oldAccessToken,
+        claimId,
+        pendingClaim.leaseUntil,
+        ttlSeconds,
+        claimNowMs,
+        expectedExpiredClaimId,
+      );
+      if (!stateClaimed) {
+        if (await this.isGrantRevoked(grantId)) {
+          await Promise.allSettled([this.finalizeRefreshClaim(oldRefreshToken, claimId)]);
+        } else {
+          await Promise.allSettled([this.restoreRefreshClaim(oldRefreshToken, claimId, oldAccessToken)]);
+        }
+        return false;
+      }
+
       // 5. Re-verify the grant was neither tombstoned nor deleted while claiming oldRefreshToken.
       const [revokedAfterClaim, oldAccessStillPresent] = await Promise.all([
         this.isGrantRevoked(grantId),
@@ -1194,7 +1230,7 @@ export class RedisTokenStore implements TokenStore {
       if (revokedAfterClaim || oldAccessStillPresent !== 1) {
         await Promise.allSettled([
           this.finalizeRefreshClaim(oldRefreshToken, claimId),
-          this.releaseGrantStateClaim(grantId, claimId),
+          releaseClaim(),
         ]);
         return false;
       }
@@ -1202,7 +1238,7 @@ export class RedisTokenStore implements TokenStore {
       // 6. Stale-lease fence before writing token:{newAccessToken}: verify our claimId still owns
       // refresh:{oldRefreshToken} and the lease is unexpired.
       if (!(await this.ownsActiveRefreshClaim(oldRefreshToken, claimId, pendingClaim.leaseUntil))) {
-        await Promise.allSettled([this.releaseGrantStateClaim(grantId, claimId)]);
+        await Promise.allSettled([releaseClaim()]);
         return false;
       }
 
@@ -1216,7 +1252,7 @@ export class RedisTokenStore implements TokenStore {
         await Promise.allSettled([
           this.deleteTokenRecord(newRecord.accessToken),
           this.deleteValidationCache(newRecord.accessToken),
-          this.releaseGrantStateClaim(grantId, claimId),
+          releaseClaim(),
         ]);
         return false;
       }
@@ -1232,7 +1268,7 @@ export class RedisTokenStore implements TokenStore {
           this.deleteRefreshIndex(newRecord.refreshToken),
           this.deleteTokenRecord(newRecord.accessToken),
           this.deleteValidationCache(newRecord.accessToken),
-          this.releaseGrantStateClaim(grantId, claimId),
+          releaseClaim(),
         ]);
         return false;
       }
@@ -1278,18 +1314,29 @@ export class RedisTokenStore implements TokenStore {
           this.deleteValidationCache(newRecord.accessToken),
           this.clearStaleLineage(oldAccessToken, newRecord.accessToken, claimId),
           this.clearStaleLineage(oldRefreshToken, newRecord.accessToken, claimId),
-          this.releaseGrantStateClaim(grantId, claimId),
+          releaseClaim(),
         ]);
         return false;
       }
 
-      // 8. IMMEDIATELY retire refresh:{oldRefreshToken} via single-key CAS Lua (only if still our
-      // claimId and lease is unexpired), BEFORE committing grant-state or deleting oldAccessToken.
-      // If the Redis client re-sent the script after a lost reply, refresh:{old} is already gone
-      // while grant-state:{grantId} STILL holds our exclusive activeClaimId (neither revoked nor
-      // reclaimed by another worker) and both replacement keys exist.
-      finalized = await this.finalizeRefreshClaim(oldRefreshToken, claimId, Date.now());
-      if (!finalized) {
+      // 8. Commit grant-state:{grantId}: advance currentAccessToken and platformRefreshHash, refusing if
+      // revoked or reclaimed meanwhile. This comes BEFORE retiring refresh:{oldRefreshToken}: the client
+      // still holds only the old refresh token, and as long as that stands, every failure can be undone
+      // (below, or by the retry that reclaims the expired claim).
+      const committed = await this.commitGrantState(
+        grantId,
+        claimId,
+        newRecord.accessToken,
+        newRecord.platformRefreshToken,
+        ttlSeconds,
+      );
+
+      // 9. Retire refresh:{oldRefreshToken} via single-key CAS Lua (only if still our claimId and lease is
+      // unexpired). If the Redis client re-sent the script after a lost reply, refresh:{old} is already gone
+      // while grant-state:{grantId} STILL names our commit (neither revoked nor reclaimed by another worker)
+      // and both replacement keys exist.
+      finalized = committed && (await this.finalizeRefreshClaim(oldRefreshToken, claimId, Date.now()));
+      if (committed && !finalized) {
         const [oldRefreshExists, newTokenExists, newRefreshExists, rawState] = await Promise.all([
           this.redis.exists(`${PREFIX_REFRESH}${oldRefreshToken}`),
           this.redis.exists(`${PREFIX_TOKEN}${newRecord.accessToken}`),
@@ -1302,7 +1349,8 @@ export class RedisTokenStore implements TokenStore {
           newTokenExists === 1 &&
           newRefreshExists === 1 &&
           state?.revoked !== true &&
-          state?.activeClaimId === claimId;
+          state?.lastCommittedClaimId === claimId &&
+          state.currentAccessToken === newRecord.accessToken;
       }
     } catch (err) {
       const cleanupResults = await Promise.allSettled([
@@ -1320,10 +1368,18 @@ export class RedisTokenStore implements TokenStore {
           if (revokedCheck[0].value) {
             await Promise.allSettled([this.finalizeRefreshClaim(oldRefreshToken, claimId)]);
           } else {
-            await Promise.allSettled([
-              this.restoreRefreshClaim(oldRefreshToken, claimId, oldAccessToken),
-              this.releaseGrantStateClaim(grantId, claimId),
-            ]);
+            // Grant-state first: if that fails, refresh:{old} must keep naming our claim, so that the retry
+            // after the lease can undo it (inspectExpiredPendingClaim).
+            try {
+              const undone = await releaseClaim();
+              const restored = await this.restoreRefreshClaim(oldRefreshToken, claimId, oldAccessToken);
+              // We held the grant, so only our own step 9 can have retired refresh:{old}, with its answer lost.
+              if (undone && !restored) {
+                await this.redis.set(`${PREFIX_REFRESH}${oldRefreshToken}`, oldAccessToken, "EX", ttlSeconds, "NX");
+              }
+            } catch {
+              // The lease ends by itself.
+            }
           }
         }
       }
@@ -1340,27 +1396,7 @@ export class RedisTokenStore implements TokenStore {
         this.deleteValidationCache(newRecord.accessToken),
         this.clearStaleLineage(oldAccessToken, newRecord.accessToken, claimId),
         this.clearStaleLineage(oldRefreshToken, newRecord.accessToken, claimId),
-        this.releaseGrantStateClaim(grantId, claimId),
-      ]);
-      return false;
-    }
-
-    // 9. Atomically commit grant-state:{grantId}: advance currentAccessToken and platformRefreshHash
-    // while refusing if revocation tombstoned the grant family during the swap window.
-    // The old refresh token is already retired, so a transient Redis transport error must not cost
-    // the client its sole remaining tokens (every subsequent use checks grant-state again).
-    const committed = await this.commitGrantState(
-      grantId,
-      claimId,
-      newRecord.accessToken,
-      newRecord.platformRefreshToken,
-      ttlSeconds,
-    ).catch(() => true);
-    if (!committed) {
-      await Promise.allSettled([
-        this.deleteRefreshIndex(newRecord.refreshToken),
-        this.deleteTokenRecord(newRecord.accessToken),
-        this.deleteValidationCache(newRecord.accessToken),
+        releaseClaim(),
       ]);
       return false;
     }
@@ -1369,7 +1405,7 @@ export class RedisTokenStore implements TokenStore {
     // lineage is recorded, the old refresh index is retired, and grant-state is committed.
     await Promise.allSettled([this.deleteTokenRecord(oldAccessToken)]);
 
-    // 11. Final fence in case revocation landed between Step 9 and Step 10.
+    // 11. Final fence in case revocation landed between Step 8 and Step 10.
     if (await this.isGrantRevoked(grantId).catch(() => false)) {
       await Promise.allSettled([
         this.deleteRefreshIndex(newRecord.refreshToken),

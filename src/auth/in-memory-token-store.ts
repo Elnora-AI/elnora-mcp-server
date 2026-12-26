@@ -159,6 +159,10 @@ export class InMemoryTokenStore implements TokenStore {
     return this.refreshIndex.get(refreshToken);
   }
 
+  async isRefreshPending(): Promise<boolean> {
+    return false;
+  }
+
   async setRefreshIndex(refreshToken: string, accessToken: string, ttlSeconds: number): Promise<void> {
     this.refreshIndex.set(refreshToken, accessToken);
     this.scheduleCleanup(() => this.refreshIndex.delete(refreshToken), ttlSeconds);

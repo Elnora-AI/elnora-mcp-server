@@ -446,9 +446,14 @@ class ClusterEnforcingRedisMock implements RedisClientLike {
       } else {
         try {
           const state = JSON.parse(entry.value) as Record<string, unknown>;
-          if (!state || typeof state !== "object" || state.revoked === true || state.activeClaimId !== argv[0]) {
+          const committed = state?.lastCommittedClaimId === argv[0] && state.currentAccessToken === argv[1];
+          if (!state || typeof state !== "object" || state.revoked === true || (state.activeClaimId !== argv[0] && !committed)) {
             result = 0;
           } else {
+            if (committed) {
+              state.currentAccessToken = argv[2];
+              delete state.lastCommittedClaimId;
+            }
             delete state.activeClaimId;
             delete state.activeClaimExpiresAt;
             if (Object.keys(state).length === 0) {
@@ -1237,8 +1242,8 @@ describe("RedisTokenStore — cluster-mode CROSSSLOT safety & concurrency races"
         true,
       );
 
-      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow(
-        "Simulated Redis write failure",
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(
+        TemporarilyUnavailableError,
       );
 
       // Grant must NOT be stranded: refresh index was restored and old access record carries renewed platform tokens.
@@ -1280,9 +1285,9 @@ describe("RedisTokenStore — cluster-mode CROSSSLOT safety & concurrency races"
         3600,
       );
 
-      // Before lease expiry: concurrent refresh is rejected without destroying token:{old}.
+      // Before lease expiry: the client is told to retry, not to sign in again, and token:{old} stays.
       await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(
-        InvalidGrantError,
+        TemporarilyUnavailableError,
       );
       expect(await store.getTokenRecord(tokens.access_token)).toBeDefined();
 
@@ -1742,10 +1747,8 @@ describe("RedisTokenStore — cluster-mode CROSSSLOT safety & concurrency races"
       }
     });
 
-    it.each([
-      ["a grant-state commit", (e: CommandEvent) => e.command === "EVAL" && e.keys[0] === "elnora:mcp:grant-state:g-late"],
-      ["a final tombstone read", (e: CommandEvent) => e.command === "GET" && e.keys[0] === "elnora:mcp:grant-state:g-late"],
-    ])("keeps the new tokens when %s fails after refresh:{old} is retired", async (_label, matches) => {
+    it("keeps the new tokens when a final tombstone read fails after refresh:{old} is retired", async () => {
+      const matches = (e: CommandEvent) => e.command === "GET" && e.keys[0] === "elnora:mcp:grant-state:g-late";
       const r1 = makeRecord({ grantId: "g-late", accessToken: "acc-1", refreshToken: "ref-1" });
       const r2 = makeRecord({ grantId: "g-late", accessToken: "acc-2", refreshToken: "ref-2" });
       await store.setTokenRecord(r1.accessToken, r1, 3600);
