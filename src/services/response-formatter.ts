@@ -248,15 +248,16 @@ function stripEmpty(data: unknown): unknown {
 
   if (Array.isArray(data)) {
     // An empty list is an answer ("there are none"), so it stays.
-    return data.map(stripEmpty).filter((v) => v !== undefined);
+    return data.map((v) => (v === null ? null : stripEmpty(v))).filter((v) => v !== undefined);
   }
 
   const obj = data as Record<string, unknown>;
   const result: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
-    if (v === null || v === undefined) continue;
+    if (v === undefined || (v === null && !/limit$/i.test(k))) continue;
     if (typeof v === "string" && v === "") continue;
-    const cleaned = stripEmpty(v);
+    // No limit is an answer too, and so is a gap in a list.
+    const cleaned = v === null ? null : stripEmpty(v);
     if (cleaned !== undefined) result[k] = cleaned;
   }
   return Object.keys(result).length > 0 ? result : undefined;

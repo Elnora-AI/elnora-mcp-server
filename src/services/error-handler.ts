@@ -33,11 +33,12 @@ export function scrubCredentials(message: string): string {
 
 const MAX_ERROR_DETAIL_CHARS = 400;
 
-/** Bare codes that some platform routes answer with in `error`. All of them pass by themselves. */
+/** Bare codes that some platform routes answer with in `error` or `code`. */
 const ERROR_CODE_TEXTS = new Map([
   ["run_elsewhere", "The run cannot be reached at this moment. Try again in a second."],
   ["owner_unavailable", "The run could not be checked at this moment. Try again in a second."],
   ["run_state_unavailable", "The run could not be checked at this moment. Try again in a second."],
+  ["not_enabled", "This feature is not switched on for this organization or server."],
 ]);
 
 /** `{ Field: ["text"] }` of a validation answer as "Field: text; Field: text". */
@@ -80,6 +81,7 @@ function extractErrorDetail(data: unknown): string {
       const code = obj.error.trim();
       raw = ERROR_CODE_TEXTS.get(code) ?? code;
     }
+    if (!raw && typeof obj.code === "string") raw = ERROR_CODE_TEXTS.get(obj.code) ?? "";
   }
   if (!raw) return "";
   const scrubbed = scrubCredentials(raw);

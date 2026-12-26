@@ -23,7 +23,9 @@ import { registerModelTools } from "./tools/models.js";
 import { registerDesignTools } from "./tools/design.js";
 import { registerSecretTools } from "./tools/secrets.js";
 import { registerBulkTools } from "./tools/bulk.js";
+import { CallToolRequestSchema, type CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
 import { isToolVisibleForScopes } from "./tools/scope-guard.js";
+import { refuseHiddenTool } from "./tools/with-guard.js";
 
 // Hoist to module scope — runs once at import time, not per-request
 const _require = createRequire(import.meta.url);
@@ -69,7 +71,7 @@ export function createElnoraServer(
       }
     }
     if (activeScopes !== undefined) {
-      filterToolsByScopes(server, activeScopes);
+      filterToolsByScopes(server, activeScopes, getContext);
     }
   }
 
@@ -109,14 +111,24 @@ export function createElnoraServer(
 /**
  * Intercept tool registration and immediately remove any tool whose scopes are not satisfied
  * by the active credential. Keeps every tool definition schema-checked while ensuring tools/list
- * only sends authorized tools and calling a hidden tool returns the SDK's "tool not found" error.
+ * only sends authorized tools. A call of a hidden tool answers which scope is missing.
  */
-function filterToolsByScopes(server: McpServer, grantedScopes: readonly string[]): void {
+function filterToolsByScopes(server: McpServer, grantedScopes: readonly string[], getContext: () => RequestContext): void {
+  const hidden = new Set<string>();
+  // McpServer sets its handlers at the first tool registration, so this comes before it.
+  const setRequestHandler = server.server.setRequestHandler.bind(server.server);
+  server.server.setRequestHandler = ((schema: unknown, handler: (request: CallToolRequest, extra: unknown) => unknown) =>
+    setRequestHandler(schema as typeof CallToolRequestSchema, ((request: CallToolRequest, extra: unknown) =>
+      schema === CallToolRequestSchema && hidden.has(request.params.name)
+        ? refuseHiddenTool(request.params.name, request.params.arguments ?? {}, getContext())
+        : handler(request, extra)) as never)) as typeof server.server.setRequestHandler;
+
   const registerTool = server.registerTool.bind(server) as (name: string, ...rest: unknown[]) => RegisteredTool;
   server.registerTool = ((name: string, ...rest: unknown[]) => {
     const tool = registerTool(name, ...rest);
     if (!isToolVisibleForScopes(name, grantedScopes)) {
       tool.remove();
+      hidden.add(name);
     }
     return tool;
   }) as typeof server.registerTool;

@@ -170,7 +170,8 @@ describe("POST /mcp tools/list", () => {
 });
 
 describe("POST /mcp tools/call", () => {
-  it("calling a scope-hidden tool by name returns tool-not-found without contacting Elnora", async () => {
+  it("calling a scope-hidden tool by name says which scope is missing and logs it, without contacting Elnora", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
     const calls = (["get", "post", "put", "patch", "del"] as const).map((m) => vi.spyOn(ElnoraApiClient.prototype, m));
 
     const { status, body } = await rpc({ Authorization: `Bearer ${await seedSignInToken(["tasks:read"])}` }, "tools/call", {
@@ -180,9 +181,21 @@ describe("POST /mcp tools/call", () => {
 
     expect(status).toBe(200);
     expect(body.result.isError).toBe(true);
-    expect(body.result.content[0].text).toMatch(/elnora_audit_list not found/);
+    expect(body.result.content[0].text).toMatch(/^Error: Insufficient scope\. This connection does not have audit:read\./);
+    expect(log.mock.calls.flat().filter((line) => String(line).includes('"elnora_audit_list"'))).toHaveLength(1);
     for (const call of calls) expect(call).not.toHaveBeenCalled();
     expect(platformPost).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["elnora_routines", { action: "delete" }, /does not have routines:write\./],
+    ["elnora_routines", {}, /does not have routines:/],
+    ["elnora_no_such_tool", {}, /elnora_no_such_tool not found/],
+  ])("calling %s with %j explains itself", async (name, args, expected) => {
+    const { body } = await rpc({ Authorization: `Bearer ${await seedSignInToken(["tasks:read"])}` }, "tools/call", { name, arguments: args });
+
+    expect(body.result.isError).toBe(true);
+    expect(body.result.content[0].text).toMatch(expected);
   });
 });
 

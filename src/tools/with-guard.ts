@@ -58,17 +58,7 @@ export function withGuard<T extends Record<string, unknown>>(
     const missing = isPublic ? [] : checkToolScopes(toolName, ctx.scopes, params);
     if (missing.length > 0) {
       logToolInvocation(toolName, params, ctx.clientId, { success: false, durationMs: Date.now() - start });
-      return {
-        content: [{
-          type: "text" as const,
-          text:
-            `Error: Insufficient scope. This connection does not have ${missing.join(", ")}. ` +
-            "API key: create a key with that scope in the Elnora web app. " +
-            "Hosted (web) connectors are read-only: use an API key or a local client. " +
-            "Otherwise sign in again and allow it.",
-        }],
-        isError: true,
-      };
+      return insufficientScope(missing);
     }
 
     // Execute handler
@@ -93,6 +83,27 @@ export function withGuard<T extends Record<string, unknown>>(
       };
     }
   };
+}
+
+function insufficientScope(missing: readonly string[]) {
+  return {
+    content: [{
+      type: "text" as const,
+      text:
+        `Error: Insufficient scope. This connection does not have ${missing.join(", ")}. ` +
+        "API key: create a key with that scope in the Elnora web app. " +
+        "Hosted (web) connectors are read-only: use an API key or a local client. " +
+        "Otherwise sign in again and allow it.",
+    }],
+    isError: true,
+  };
+}
+
+/** Log and answer a call of a tool that the scopes of the connection hide from its tool list. */
+export function refuseHiddenTool(toolName: string, params: Record<string, unknown>, ctx: RequestContext) {
+  logToolInvocation(toolName, params, ctx.clientId, { success: false, durationMs: 0 });
+  const knownCall = getRequiredScopesForCall(toolName, params) !== undefined;
+  return insufficientScope(knownCall ? checkToolScopes(toolName, ctx.scopes, params) : TOOL_SCOPES[toolName]);
 }
 
 /**

@@ -34,6 +34,13 @@ function largestFit(total: number, fits: (n: number) => boolean): number {
   return low;
 }
 
+/** Without the token counts and step list of its run, which are most of a short reply. `compact: false` keeps them. */
+function withoutRunDetails(message: Message, { compact }: OutputOptions): Message {
+  if (compact === false || message.metadata === null || typeof message.metadata !== "object") return message;
+  const { usage: _usage, activity: _activity, ...metadata } = message.metadata as Record<string, unknown>;
+  return { ...message, metadata };
+}
+
 /** Shorten one message that is too large alone: first its metadata, then its content. */
 function shortenMessage(message: Message, fits: (message: Message) => boolean): Message {
   let shorter = message;
@@ -118,7 +125,10 @@ export function registerTaskTools(
     },
     withGuard("elnora_tasks_get", getContext, async ({ taskId, includeMessages, compact, fields }) => {
       try {
-        const task = await getClient().get<TaskDetail>(`/tasks/${taskId}`, { includeMessages: String(includeMessages) });
+        const { messages, ...rest } = await getClient().get<TaskDetail>(`/tasks/${taskId}`, { includeMessages: String(includeMessages) });
+        const task: TaskDetail = includeMessages
+          ? { ...rest, messages: messages?.map((m) => withoutRunDetails(m, { compact })) }
+          : { ...rest, messagesOmitted: true };
         return { content: [{ type: "text" as const, text: JSON.stringify(keepNewestMessages(task, { compact, fields })) }] };
       } catch (error) {
         return { content: [{ type: "text" as const, text: handleApiError(error) }], isError: true };
@@ -201,7 +211,7 @@ export function registerTaskTools(
     {
       title: "elnora_tasks_messages",
       description:
-        "List a task's messages, newest page first, each page oldest to newest. Long pages are shortened; follow nextCursor for older messages.",
+        "List a task's messages, newest page first, each page oldest to newest. Long pages are shortened; follow nextCursor for older messages. compact=false adds each run's usage and activity.",
       inputSchema: {
         taskId: z.string().uuid().describe("Task UUID"),
         limit: z.number().int().min(1).max(100).default(50).describe("Max messages"),
@@ -213,8 +223,10 @@ export function registerTaskTools(
     withGuard("elnora_tasks_messages", getContext, async ({ taskId, limit, cursor, compact, fields }) => {
       try {
         const client = getClient();
-        const loadPage = (pageLimit: number) =>
-          client.get<MessagePage>(`/tasks/${taskId}/messages`, { limit: pageLimit, ...(cursor ? { cursor } : {}) });
+        const loadPage = async (pageLimit: number): Promise<MessagePage> => {
+          const page = await client.get<MessagePage>(`/tasks/${taskId}/messages`, { limit: pageLimit, ...(cursor ? { cursor } : {}) });
+          return { ...page, items: page?.items?.map((m) => withoutRunDetails(m, { compact })) };
+        };
         const sizeWith = (page: MessagePage, items: Message[]) => answerSize({ ...page, items }, { compact, fields });
 
         let pageLimit = limit;

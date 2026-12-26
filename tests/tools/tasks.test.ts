@@ -118,7 +118,37 @@ describe("elnora_tasks_messages", () => {
   });
 });
 
+describe("the run details of a message", () => {
+  const metadata = { status: "completed", stop_reason: "limit", sources: [{ id: "s" }], usage: { calls: 3 }, activity: [{ kind: "tool" }] };
+  const reply = { id: "m1", role: "assistant", content: "4.76", metadata };
+  const answers = {
+    elnora_tasks_messages: { items: [reply], hasMore: false },
+    elnora_tasks_get: { id: TASK_ID, messages: [reply] },
+  };
+
+  it.each(Object.entries(answers))("%s leaves out usage and activity unless the full form is asked for", async (name, answer) => {
+    const { client, invoke } = makeServerWithSpyClient();
+    client.get.mockResolvedValue(answer);
+    const read = async (args: Record<string, unknown>) => {
+      const parsed = JSON.parse((await invoke(name, { taskId: TASK_ID, limit: 50, includeMessages: true, ...args })).content[0].text);
+      return (parsed.items ?? parsed.messages)[0].metadata;
+    };
+
+    expect(await read({})).toEqual({ status: "completed", stop_reason: "limit", sources: [{ id: "s" }] });
+    expect(await read({ compact: false })).toEqual(metadata);
+  });
+});
+
 describe("elnora_tasks_get", () => {
+  it("says that the messages were left out, instead of an empty list", async () => {
+    const { client, invoke } = makeServerWithSpyClient();
+    client.get.mockResolvedValue({ id: TASK_ID, messageCount: 4, messages: [] });
+
+    const result = await invoke("elnora_tasks_get", { taskId: TASK_ID, includeMessages: false });
+
+    expect(JSON.parse(result.content[0].text)).toEqual({ id: TASK_ID, messageCount: 4, messagesOmitted: true });
+  });
+
   it("a task with a long conversation keeps the newest message", async () => {
     const { client, invoke } = makeServerWithSpyClient();
     client.get.mockResolvedValue({ id: TASK_ID, title: "Long", isRunning: false, messages: makeMessages(50, 5_000) });

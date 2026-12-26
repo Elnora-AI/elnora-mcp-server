@@ -125,11 +125,9 @@ async function checkApiKey(
 ): Promise<ApiKeyValidationResult | null> {
   try {
     const cached = await store.getApiKeyValidation(keyHash);
-    if (cached !== undefined) {
-      // Backwards compatibility: entries written before scopes were cached only have userId.
-      // They normalize to [], which intentionally fails closed until the cache entry expires.
-      return cached === null ? null : { ...cached, scopes: parsePlatformScopes(cached.scopes) };
-    }
+    if (cached === null) return null;
+    // An entry written before scopes were cached does not say what the key may do, so ask again.
+    if (cached?.scopes) return { ...cached, scopes: parsePlatformScopes(cached.scopes) };
   } catch (err) {
     logAuthEvent("api_key_cache_error", "unknown", {
       error: err instanceof Error ? err.message : "Unknown error",

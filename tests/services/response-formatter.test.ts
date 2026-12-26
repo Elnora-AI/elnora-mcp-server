@@ -38,6 +38,11 @@ describe("formatToolResult", () => {
     expect(formatToolResult('{"note":"","tags":[]}', { compact: true })).toBe('{"tags":[]}');
   });
 
+  it("keeps a null that is an answer: no limit, and a gap in a list", () => {
+    const usage = { limit: null, monthlyLimit: null, spent: 3, values: [1, null, 3] };
+    expect(shapeResult({ ...usage, note: null }, {})).toEqual(usage);
+  });
+
   it("compacts a non-empty result (strips null/empty fields)", () => {
     const out = formatToolResult('{"id":"x","note":null,"tags":[]}', { compact: true });
     expect(JSON.parse(out)).toEqual({ id: "x", tags: [] });

@@ -133,14 +133,14 @@ describe("validateApiKey caching", () => {
     expect(result).toEqual({ userId: "7", scopes: ["tasks:read", "account:read"] });
   });
 
-  it("normalizes a legacy cache entry without scopes to an empty, fail-closed scope list", async () => {
+  it("checks the key again when a legacy cache entry has no scopes", async () => {
     const keyHash = crypto.createHmac("sha256", config.mcpServiceKey).update(testKey).digest("hex");
-    await store.setApiKeyValidation(keyHash, { userId: "legacy-user" } as never, 90);
+    await store.setApiKeyValidation(keyHash, { userId: "42" } as never, 90);
+    vi.mocked(axios.post).mockResolvedValueOnce({ data: { valid: true, userId: "42", scopes: "tasks:read" } });
 
-    const result = await validateApiKey(testKey, config, store);
-
-    expect(result).toEqual({ userId: "legacy-user", scopes: [] });
-    expect(vi.mocked(axios.post)).not.toHaveBeenCalled();
+    expect(await validateApiKey(testKey, config, store)).toEqual({ userId: "42", scopes: ["tasks:read"] });
+    expect(await validateApiKey(testKey, config, store)).toEqual({ userId: "42", scopes: ["tasks:read"] });
+    expect(vi.mocked(axios.post)).toHaveBeenCalledTimes(1);
   });
 
   it("fails closed to no scopes when the platform omits or malformed-marks them", async () => {

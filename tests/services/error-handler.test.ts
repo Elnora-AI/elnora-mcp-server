@@ -176,6 +176,12 @@ describe("handleApiError", () => {
     expect(handleApiError(makeAxiosError(status, { error: code }))).toBe(expected);
   });
 
+  it("a feature that is switched off does not read as a wrong ID", () => {
+    expect(handleApiError(makeAxiosError(404, { code: "not_enabled" }))).toBe(
+      "Error: Resource not found. This feature is not switched on for this organization or server.",
+    );
+  });
+
   it("a bare 404 keeps the advice", () => {
     expect(handleApiError(makeAxiosError(404, { title: "Not Found", status: 404 }))).toBe(
       "Error: Resource not found. Check the ID is correct.",
