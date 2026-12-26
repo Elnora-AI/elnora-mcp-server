@@ -91,19 +91,27 @@ On first connection, a browser window will open for OAuth login. Subsequent requ
 
 Most MCP clients handle OAuth automatically. On first connection:
 
-1. A browser window opens for login
-2. If the application is a hosted (web) connector, a consent screen shows which application is
-   requesting access and where the authorization code will be delivered — review it and approve
-3. You authenticate with your Elnora account
-4. The client receives a token and uses it for subsequent requests
+1. A browser window opens with a consent screen. It shows which application is requesting access, what
+   it may do, and where the authorization code will be delivered — review it and approve
+2. You authenticate with your Elnora account
+3. The client receives a token and uses it for subsequent requests
 
 No manual configuration needed.
 
-A sign-in session does not list the tools for organization details, members and invitations (including
-accepting one), organization settings, API keys, the audit log, or platform administration. To manage
-organization members, send invitations, change settings, or use API keys or the audit log from an MCP client,
-connect with an API key; what you can do depends on your role in the organization. Accept an invitation from
-its link in your browser.
+A default sign-in leaves out these seven scopes. An application must ask for them by name. If yours cannot,
+connect with an API key that has them.
+
+| Scope | What it opens |
+|-------|---------------|
+| `orgs:export` | Exports of the organization's data |
+| `orgs:write` | Changes to organization settings |
+| `audit:read` | The organization's audit log |
+| `secrets:read` | The list of saved secrets (metadata only, never the values) |
+| `api-keys:read` | The list of your API keys and the creation policy |
+| `account:write` | Changes to your profile, and accepting agreements |
+| `connections:write` | Changes to your personal connections |
+
+A hosted (web) connector gets read-only access, and none of these seven.
 
 ### API Key
 
@@ -126,33 +134,53 @@ If your client only exposes a single bearer/token field, you can instead pass
 the same key as `Authorization: Bearer YOUR_API_KEY` — the server accepts an
 Elnora API key on either header.
 
+A key has the scopes that were chosen when it was created.
+
 **Security best practices:**
 - Never commit API keys to version control
 - Use environment variables or a secrets manager
 - Rotate keys periodically via the Elnora dashboard
 - Use OAuth when possible — it handles token refresh automatically
 
+### Which tools you see
+
+The scopes of the connection decide which tools it lists, for sign-ins and for API keys. What a call may do
+also depends on your role in the organization. `elnora_whoami` shows your organization, role, and scopes.
+
+Member, invitation, and API-key changes are made in the Elnora web app. Accept an invitation from its link in
+your browser.
+
 ## Capabilities
 
-The tools fall into the categories below. An API-key connection lists every tool; a sign-in session leaves out the organization, API-key, audit-log and platform-administration tools (see [Authentication](#authentication)).
+| Category | What you can do |
+|----------|-----------------|
+| Protocols | Generate optimized bioprotocols from natural language descriptions |
+| Tasks | Create conversation threads, send messages, get AI responses |
+| Messages | Chat with Elnora's AI within a task context |
+| Files | Upload, download, version, fork, and manage protocol files |
+| Folders | Organize files into nested folder structures |
+| Review | Approve or reject proposed Knowledge Base changes |
+| Library | Access the organization's shared protocol library |
+| Search | Full-text search across tasks, files, and all resources |
+| Routines | Create, edit, pause, run, and delete scheduled and command routines |
+| Skills | View, edit, publish, and restore personal and organization skills |
+| Credits and usage | View credits, usage, and spend limits; manage saved usage views |
+| Knowledge sources | Sync knowledge from SharePoint, OneDrive, and Google Drive |
+| Connections | View providers and manage your personal connections |
+| Models | View the model catalogue and policy; request a task budget increase |
+| Design | Manage the organization's design profile and logo |
+| Saved secrets | List saved secrets (metadata only, never the values) |
+| Bulk | Run up to 50 file, task, or review actions in one call |
+| Organizations | Settings, billing status, members (read), exports |
+| API Keys | List your keys |
+| Audit | Query organization audit logs |
+| Account | Manage user profile and agreements |
+| Feedback | Submit platform feedback |
+| Health | Verify API connectivity |
 
-| Category | Tools | What you can do |
-|----------|------:|-----------------|
-| Protocols | 1 | Generate optimized bioprotocols from natural language descriptions |
-| Tasks | 6 | Create conversation threads, send messages, get AI responses |
-| Messages | 1 | Chat with Elnora's AI within a task context |
-| Files | 18 | Upload, download, version, fork, and manage protocol files |
-| Projects | 10 | Create projects and manage team membership |
-| Organizations | 13 | Org settings, billing, member invitations |
-| Folders | 5 | Organize files into nested folder structures |
-| Library | 5 | Access the organization's shared protocol library |
-| Search | 3 | Full-text search across tasks, files, and all resources |
-| API Keys | 3 | Create and manage personal API keys |
-| Audit | 1 | Query organization audit logs |
-| Account | 4 | Manage user profile and agreements |
-| Feedback | 1 | Submit platform feedback |
-| Feature Flags | 2 | Check feature availability |
-| Health | 1 | Verify API connectivity |
+A new routine or an edit does not apply at once. It waits until its owner clicks Save routine in Elnora under Settings > Routines.
+
+Projects no longer exist. Organize your files in folders.
 
 ## Examples
 
@@ -160,7 +188,7 @@ The tools fall into the categories below. An API-key connection lists every tool
 
 > "Use Elnora to generate a HEK 293 cell maintenance protocol"
 
-The assistant will call `elnora_generate_protocol` with your description and return the generated protocol. This can take 30-120s for complex requests.
+The assistant will call `elnora_protocols_generate` with your description. The call returns at once and starts a paid run (uses credits). The assistant then polls `elnora_tasks_messages` until the protocol is ready.
 
 ### Search and read files
 
@@ -170,9 +198,9 @@ The assistant will call `elnora_generate_protocol` with your description and ret
 
 > "Show me my active Elnora tasks and get the messages from the latest one"
 
-### Organize a project
+### Organize files in folders
 
-> "Create a new project called 'Q3 Assays', add a folder for each cell line, and invite alex@example.com"
+> "Create a folder called 'Q3 Assays' in my Elnora Knowledge Base, with a folder for each cell line inside it"
 
 ## Troubleshooting
 
@@ -180,7 +208,8 @@ The assistant will call `elnora_generate_protocol` with your description and ret
 |-------|-------|----------|
 | 401 Unauthorized | Missing or expired token | Re-authenticate via OAuth or check your API key |
 | 403 Forbidden | Insufficient permissions | Verify your account has access to the requested resource |
-| 408 / Timeout | Complex operation taking too long | Protocol generation can take up to 120s — try again or simplify the request |
+| 408 / Timeout | The operation took too long to answer | It may still be in progress — check the result before you try again |
+| A tool is not listed | The connection does not have its scope | Sign in again, or use an API key with that scope (see [Authentication](#authentication)) |
 | Connection refused | Server unreachable | Check your internet connection; verify `https://mcp.elnora.ai/health` is accessible |
 
 If you encounter persistent issues, please [open a GitHub issue](https://github.com/Elnora-AI/elnora-mcp-server/issues).
