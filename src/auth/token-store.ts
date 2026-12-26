@@ -18,11 +18,12 @@ export interface TokenStore {
   // --- Token records (long-lived, 30 day TTL) ---
   getTokenRecord(accessToken: string): Promise<TokenRecord | undefined>;
   setTokenRecord(accessToken: string, record: TokenRecord, ttlSeconds: number): Promise<void>;
-  /** Atomically replace an existing token record only if it has not been deleted/revoked (Redis SET XX). */
+  /** Atomically replace an existing token record only if it has not been deleted/revoked. */
   updateTokenRecordIfExists(accessToken: string, record: TokenRecord, ttlSeconds: number): Promise<boolean>;
   deleteTokenRecord(accessToken: string): Promise<void>;
 
   // --- Refresh token index (refreshToken → accessToken mapping) ---
+  /** The access token of the grant; undefined also while another request is rotating it. */
   getRefreshIndex(refreshToken: string): Promise<string | undefined>;
   setRefreshIndex(refreshToken: string, accessToken: string, ttlSeconds: number): Promise<void>;
   deleteRefreshIndex(refreshToken: string): Promise<void>;
