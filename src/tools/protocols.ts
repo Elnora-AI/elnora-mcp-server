@@ -50,9 +50,10 @@ export function registerProtocolTools(
             success: false,
             durationMs: Date.now() - msgStart,
           });
+          const detail = handleApiError(msgError).replace(/^Error:\s*/, "").replace(/\.$/, "");
           return {
             content: [{ type: "text" as const, text: JSON.stringify({
-              error: `Task created but message failed: ${msgError instanceof Error ? msgError.message : String(msgError)}. Retry with elnora_tasks_send.`,
+              error: `Task created but message failed: ${detail}. Retry with elnora_tasks_send.`,
               taskId: task.id,
             }) }],
             isError: true,

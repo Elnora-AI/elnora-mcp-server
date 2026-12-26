@@ -16,16 +16,24 @@ import { join, resolve } from "node:path";
 import { registerTaskTools } from "../src/tools/tasks.js";
 import { registerFileTools } from "../src/tools/files.js";
 import { registerProtocolTools } from "../src/tools/protocols.js";
-import { registerProjectTools } from "../src/tools/projects.js";
 import { registerOrgTools } from "../src/tools/orgs.js";
 import { registerFolderTools } from "../src/tools/folders.js";
+import { registerReviewTools } from "../src/tools/review.js";
 import { registerLibraryTools } from "../src/tools/library.js";
 import { registerSearchTools } from "../src/tools/search.js";
+import { registerRoutineTools } from "../src/tools/routines.js";
+import { registerSkillTools } from "../src/tools/skills.js";
+import { registerCreditsUsageTools } from "../src/tools/credits-usage.js";
+import { registerSourceTools } from "../src/tools/sources.js";
+import { registerConnectionTools } from "../src/tools/connections.js";
+import { registerModelTools } from "../src/tools/models.js";
+import { registerDesignTools } from "../src/tools/design.js";
+import { registerSecretTools } from "../src/tools/secrets.js";
+import { registerBulkTools } from "../src/tools/bulk.js";
 import { registerApiKeyTools } from "../src/tools/api-keys.js";
 import { registerAuditTools } from "../src/tools/audit.js";
 import { registerAccountTools } from "../src/tools/account.js";
 import { registerFeedbackTools } from "../src/tools/feedback.js";
-import { registerFlagTools } from "../src/tools/flags.js";
 import { registerHealthTools } from "../src/tools/health.js";
 import { OUTPUT_OPTIONS_SCHEMA } from "../src/services/response-formatter.js";
 
@@ -87,16 +95,24 @@ const REGISTRATIONS: [string, (s: any, gc: any, gx: any) => void][] = [
 	["tasks", registerTaskTools],
 	["files", registerFileTools],
 	["protocols", registerProtocolTools],
-	["projects", registerProjectTools],
-	["orgs", registerOrgTools],
 	["folders", registerFolderTools],
+	["review", registerReviewTools],
 	["library", registerLibraryTools],
 	["search", registerSearchTools],
+	["routines", registerRoutineTools],
+	["skills", registerSkillTools],
+	["credits-usage", registerCreditsUsageTools],
+	["sources", registerSourceTools],
+	["connections", registerConnectionTools],
+	["models", registerModelTools],
+	["design", registerDesignTools],
+	["secrets", registerSecretTools],
+	["bulk", registerBulkTools],
+	["orgs", registerOrgTools],
 	["api-keys", registerApiKeyTools],
 	["audit", registerAuditTools],
 	["account", registerAccountTools],
 	["feedback", registerFeedbackTools],
-	["flags", registerFlagTools],
 	["health", registerHealthTools],
 ];
 
@@ -284,19 +300,27 @@ function renderTool(t: Captured): string {
 // category metadata
 // ---------------------------------------------------------------------------
 const CATEGORY: Record<string, { title: string; blurb: string }> = {
-	tasks: { title: "Tasks", blurb: "Create tasks and drive the Elnora agent." },
-	files: { title: "Files", blurb: "Upload, manage, and organize workspace files." },
+	tasks: { title: "Tasks", blurb: "Create tasks, send messages, inspect provenance, and drive the Elnora agent." },
+	files: { title: "Files", blurb: "Upload, download, edit, version, share, and execute workspace files." },
 	protocols: { title: "Protocols", blurb: "Generate and optimize bioprotocols." },
-	projects: { title: "Projects", blurb: "Create and manage projects and members." },
-	orgs: { title: "Organizations", blurb: "Manage organizations, members, and invitations." },
-	folders: { title: "Folders", blurb: "Create and manage folders." },
+	folders: { title: "Folders", blurb: "Organize Knowledge Base folders, permissions, and batch uploads." },
+	review: { title: "Review", blurb: "List, approve, and reject Knowledge Base review queue items." },
 	library: { title: "Library", blurb: "Manage your organization's shared library." },
-	search: { title: "Search", blurb: "Search across your knowledge base and content." },
-	"api-keys": { title: "API keys", blurb: "Create, list, and revoke API keys." },
+	search: { title: "Search", blurb: "Search across tasks, files, and file contents." },
+	routines: { title: "Routines", blurb: "Create, run, and manage scheduled routines." },
+	skills: { title: "Skills", blurb: "Inspect, edit, publish, and manage skills and workflows." },
+	"credits-usage": { title: "Credits & usage", blurb: "Inspect credit balance, spend reports, saved views, and spend limits." },
+	sources: { title: "Sources", blurb: "Manage connected external knowledge sources and sync jobs." },
+	connections: { title: "Connections", blurb: "Inspect integration providers and manage personal MCP connections." },
+	models: { title: "Models", blurb: "Inspect the model catalogue, organization policy, and ZDR preview." },
+	design: { title: "Design", blurb: "Read and update your organization's design and brand profile." },
+	secrets: { title: "Secrets", blurb: "Inspect secret metadata inventory (values and mutations stay web-only)." },
+	bulk: { title: "Bulk", blurb: "Execute bounded-concurrency bulk file, task, and review operations." },
+	orgs: { title: "Organizations", blurb: "Inspect organization details, members, invitations, billing status, and SSO status; run compliance exports; and update non-membership settings (membership, invitation, billing, and SSO mutations stay web-only)." },
+	"api-keys": { title: "API keys", blurb: "Inspect API key metadata and key creation policy (creating and revoking keys stay web-only)." },
 	audit: { title: "Audit", blurb: "Read your organization's audit log." },
-	account: { title: "Account", blurb: "Manage your account profile and agreements." },
+	account: { title: "Account", blurb: "Inspect your identity, profile, and legal agreements." },
 	feedback: { title: "Feedback", blurb: "Submit product feedback." },
-	flags: { title: "Feature flags", blurb: "Read feature flags." },
 	health: { title: "Health", blurb: "Service health checks." },
 };
 

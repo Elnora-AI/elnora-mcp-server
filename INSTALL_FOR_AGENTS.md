@@ -67,10 +67,11 @@ There are two ways to authenticate, both first-class:
   `https://mcp.elnora.ai/.well-known/oauth-authorization-server`. Best when a
   human is at an interactive client (a browser can open).
 - **API key** via an `X-API-Key` header. Best for a **headless** agent, a
-  server, or CI where no browser is available, and the way to manage
-  organization members, send invitations, or use API keys or the audit log,
-  depending on the user's role in the organization. The key is created in the
-  Elnora dashboard and starts with `elnora_live_`.
+  server, or CI where no browser is available; access is bounded by the scopes
+  granted when creating the key. (Organization membership and invitation
+  changes, billing/payment changes, and creating or revoking API keys stay
+  browser-only in the Elnora dashboard.) The key is created in the Elnora
+  dashboard and starts with `elnora_live_`.
 
 Choose deliberately and tell the user which you picked and why:
 
@@ -187,13 +188,15 @@ Have the client list the server's tools. In Claude Code, run the `/mcp` command
 
 Gates:
 - The list is **non-empty** and every tool name is prefixed `elnora_` in the
-  shape `elnora_{group}_{action}` — e.g. `elnora_health_check`,
-  `elnora_projects_list`, `elnora_files_upload`. The groups span protocols,
-  tasks, files, projects, organizations, folders, library, search, API keys,
-  audit, account, feedback, feature flags, and health (see the README's
-  capability table). A sign-in (OAuth) session lists no API-key, audit or
-  feature-flag tools and fewer organization tools; that is expected (see the
-  README's Authentication section).
+  shape `elnora_{group}` or `elnora_{group}_{action}` — e.g.
+  `elnora_health_check`, `elnora_tasks_list`, `elnora_files_upload`. The groups
+  span protocols, tasks, files, folders, review, library, search, routines,
+  skills, credits & usage, sources, connections, models, design, secrets, bulk,
+  organizations, API keys, audit, account, feedback, and health (see the
+  README's capability table). Both OAuth sessions and API keys dynamically
+  filter `tools/list` to the scopes granted to that credential, and web-only
+  operations (organization membership/invitation changes, billing mutations,
+  API key creation/revocation) are never exposed over MCP.
 - If the list is **empty** or the client reports **401 Unauthorized**, auth did
   not take. For API-key auth, re-check the header value and that the key starts
   with `elnora_live_`. For OAuth, re-run the login. Don't proceed to Step 5
@@ -211,11 +214,11 @@ a JSON health payload, not an error.
 
 Then confirm an authenticated read works:
 
-> Ask your client: **"List my Elnora projects."**
+> Ask your client: **"List my Elnora tasks."**
 
-The client should call `elnora_projects_list` and return your projects — or an
+The client should call `elnora_tasks_list` and return your tasks — or an
 **empty list** if you have none. An empty list is a *pass* (you may simply have
-no projects yet); distinguish it from an error.
+no tasks yet); distinguish it from an error.
 
 Failure modes:
 - **401 Unauthorized** — the token or key wasn't accepted. OAuth: re-run the
@@ -259,7 +262,7 @@ finish it before reporting done.
    shows `elnora`, or the client's equivalent).
 3. The client shows a **non-empty** set of `elnora_*` tools.
 4. A call to `elnora_health_check` returns a health payload (not an error), and
-   a call to `elnora_projects_list` returns projects or a clean empty list.
+   a call to `elnora_tasks_list` returns tasks or a clean empty list.
 5. If API-key auth: the key is stored **only** in the client's own MCP config
    (user-scoped / outside any git repo), starts with `elnora_live_`, and is not
    written into any committed file.

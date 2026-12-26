@@ -99,11 +99,14 @@ Most MCP clients handle OAuth automatically. On first connection:
 
 No manual configuration needed.
 
-A sign-in session does not list the tools for organization details, members and invitations (including
-accepting one), organization settings, API keys, the audit log, or platform administration. To manage
-organization members, send invitations, change settings, or use API keys or the audit log from an MCP client,
-connect with an API key; what you can do depends on your role in the organization. Accept an invitation from
-its link in your browser.
+Both OAuth 2.1 sessions and API keys filter `tools/list` dynamically to the scopes granted to the
+credential. Sensitive account and organization mutations are **web-only** (requiring a signed-in
+browser session at [platform.elnora.ai](https://platform.elnora.ai)) and are not exposed over MCP,
+even with an API key: organization membership and invitation changes (inviting members, updating
+roles, removing members, cancelling/resending/accepting invitations), billing/payment changes, SSO
+configuration edits, creating or revoking API keys, account deletion, and platform administration.
+Organization MCP tools cover read/inspection, compliance data exports, and non-membership settings
+(name/description, default organization, Knowledge Base auto-tidy).
 
 ### API Key
 
@@ -134,24 +137,31 @@ Elnora API key on either header.
 
 ## Capabilities
 
-The tools fall into the categories below. An API-key connection lists every tool; a sign-in session leaves out the organization, API-key, audit-log and platform-administration tools (see [Authentication](#authentication)).
+The server exposes 131 tools across 22 categories. Every connection — OAuth 2.1 or API key — dynamically lists only the tools authorized by its granted scopes (see [Authentication](#authentication)).
 
 | Category | Tools | What you can do |
 |----------|------:|-----------------|
 | Protocols | 1 | Generate optimized bioprotocols from natural language descriptions |
-| Tasks | 6 | Create conversation threads, send messages, get AI responses |
-| Messages | 1 | Chat with Elnora's AI within a task context |
-| Files | 18 | Upload, download, version, fork, and manage protocol files |
-| Projects | 10 | Create projects and manage team membership |
-| Organizations | 13 | Org settings, billing, member invitations |
-| Folders | 5 | Organize files into nested folder structures |
-| Library | 5 | Access the organization's shared protocol library |
-| Search | 3 | Full-text search across tasks, files, and all resources |
-| API Keys | 3 | Create and manage personal API keys |
-| Audit | 1 | Query organization audit logs |
-| Account | 4 | Manage user profile and agreements |
+| Tasks | 23 | Create tasks, send messages, inspect provenance/work records, manage attachments and runtime controls |
+| Files | 36 | Format catalog, upload/download, version, edit, extract Office text, share, and run scripts |
+| Folders | 27 | Organize Knowledge Base folder hierarchies, sharing/ACL controls, and batch uploads |
+| Review | 3 | List, approve, and reject Knowledge Base review queue items |
+| Library | 5 | Access and organize the organization's shared protocol library |
+| Search | 4 | Full-text search across tasks, files, file contents, and all resources |
+| Routines | 1 | Manage scheduled routines and inspect versions |
+| Skills | 1 | List, edit, publish, restore, and delete personal and organization skills |
+| Credits & Usage | 1 | Inspect credit balance, spend reports, saved usage views, and limits (billing mutations stay web-only) |
+| Sources | 1 | Connect, sync, pause, recover, and manage external knowledge sources |
+| Connections | 1 | Inspect integration catalog/providers and manage personal MCP connections |
+| Models | 1 | Inspect model catalogue, policy status, ZDR preview, and submit budget requests |
+| Design | 1 | Read and update organization design and brand profile |
+| Secrets | 1 | Inspect secret metadata inventory (never secret values; mutations stay web-only) |
+| Bulk | 1 | Execute up to 50 file, task, or review actions in one bounded-concurrency call |
+| Organizations | 13 | Read org details, members, invitations, billing status, and SSO status; run compliance exports; update non-membership settings (membership, invitation, billing, and SSO mutations stay web-only) |
+| API Keys | 2 | List API key metadata and read key creation policy (creating/revoking keys stays web-only) |
+| Audit | 1 | Query organization audit logs (CSV export stays web-only) |
+| Account | 5 | Inspect caller identity (`elnora_whoami`), profile, and legal agreements (account deletion stays web-only) |
 | Feedback | 1 | Submit platform feedback |
-| Feature Flags | 2 | Check feature availability |
 | Health | 1 | Verify API connectivity |
 
 ## Examples
@@ -160,19 +170,19 @@ The tools fall into the categories below. An API-key connection lists every tool
 
 > "Use Elnora to generate a HEK 293 cell maintenance protocol"
 
-The assistant will call `elnora_generate_protocol` with your description and return the generated protocol. This can take 30-120s for complex requests.
+The assistant will call `elnora_protocols_generate` with your description and return the task and queued message. Poll `elnora_tasks_get` and `elnora_tasks_messages` until the assistant reply completes.
 
 ### Search and read files
 
-> "List my files in Elnora, then show me the content of the most recent protocol"
+> "List my files in Elnora, then download the content of the most recent protocol"
 
 ### Manage tasks
 
 > "Show me my active Elnora tasks and get the messages from the latest one"
 
-### Organize a project
+### Organize Knowledge Base folders
 
-> "Create a new project called 'Q3 Assays', add a folder for each cell line, and invite alex@example.com"
+> "Create a Knowledge Base folder called 'Q3 Assays', add a subfolder for each cell line, and share it with the organization"
 
 ## Troubleshooting
 

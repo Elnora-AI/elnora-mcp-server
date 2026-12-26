@@ -1,25 +1,28 @@
 import axios from "axios";
 
 /**
- * Patterns that match API keys and long token-like strings.
+ * Patterns that match API keys, presigned/signed URLs, and long token-like strings.
  * Scrubbed from all error output to prevent credential leaks.
  */
 const CREDENTIAL_PATTERNS = [
   /elnora_live_[A-Za-z0-9_-]{10,}/g,
   /ELNORA_API_KEY=[^\s&]+/gi,
   /ELNORA_MCP_API_KEY=[^\s&]+/gi,
-  /Bearer\s+[A-Za-z0-9._-]{20,}/g,
+  /Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
   /X-API-Key:\s*[^\s]+/gi,
+  // Presigned storage / credential-bearing query URLs (AWS S3, GCS, Azure SAS, generic token query params)
+  /https?:\/\/[^\s"'<>]*[?&](?:X-Amz-[A-Za-z-]+|X-Goog-[A-Za-z-]+|Signature|AWSAccessKeyId|sig|token|access_token|api_key)=[^\s"'<>]+/gi,
   // Catch generic hex token-like strings (40+ hex chars, e.g. SHA tokens)
   /\b[0-9a-f]{40,}\b/gi,
 ];
 
 /**
- * Scrub potential credentials from error messages.
- * Replaces API keys, bearer tokens, and long token-like strings with [REDACTED].
+ * Scrub potential credentials, presigned URLs, and stack-trace lines from error messages.
+ * Replaces API keys, bearer tokens, presigned URLs, and long token-like strings with [REDACTED].
  */
-function scrubCredentials(message: string): string {
-  let scrubbed = message;
+export function scrubCredentials(message: string): string {
+  // Drop stack trace frames if appended to a raw message
+  let scrubbed = message.replace(/\r?\n\s+at\s+[\s\S]*/, "");
   for (const pattern of CREDENTIAL_PATTERNS) {
     // Reset lastIndex for global regexes
     pattern.lastIndex = 0;
@@ -107,5 +110,9 @@ export function handleApiError(error: unknown): string {
   }
 
   const rawMessage = error instanceof Error ? error.message : String(error);
-  return `Error: Unexpected error: ${scrubCredentials(rawMessage)}`;
+  const scrubbed = scrubCredentials(rawMessage.trim());
+  const bounded = scrubbed.length > MAX_ERROR_DETAIL_CHARS
+    ? `${scrubbed.slice(0, MAX_ERROR_DETAIL_CHARS - 3)}...`
+    : scrubbed;
+  return `Error: Unexpected error: ${bounded}`;
 }

@@ -174,16 +174,18 @@ describe("ElnoraApiClient", () => {
   });
 
   describe("getFileContent", () => {
-    it("gets file content by ID", async () => {
-      mockGet.mockResolvedValueOnce({
-        data: { content: "# Protocol", name: "test.md", fileType: "text/markdown" },
-      });
+    it("gets presigned downloadUrl and versionId by file ID", async () => {
+      const payload = {
+        downloadUrl: "https://storage.example.com/files/file-id?X-Amz-Signature=abc123",
+        versionId: "db025baa-3d6d-4c32-8e0b-b15bc1b827b7",
+      };
+      mockGet.mockResolvedValueOnce({ data: payload });
       const client = new ElnoraApiClient({ apiUrl: "https://api.test.com" }, "token");
 
       const result = await client.getFileContent("file-id");
 
       expect(mockGet).toHaveBeenCalledWith("/files/file-id/content", { params: {}, headers: {} });
-      expect(result).toEqual({ content: "# Protocol", name: "test.md", fileType: "text/markdown" });
+      expect(result).toEqual(payload);
     });
   });
 

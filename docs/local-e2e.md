@@ -46,14 +46,14 @@ npx @modelcontextprotocol/inspector http://localhost:3000/mcp
 
 In the Inspector UI:
 1. Connect with `X-API-Key: <your-key>` header.
-2. Click **List Tools**. The count must equal the CLI registry count (as
-   of this writing, 90 tools). Every name is `elnora_{group}_{action}`.
+2. Click **List Tools**. The count must match the registered tools authorized
+   by the key's scopes. Every name uses `elnora_{group}` or `elnora_{group}_{action}`.
 3. Call five representative tools and verify successful JSON responses:
    - `elnora_health_check` — public, no auth.
    - `elnora_account_get` — read, needs `account:read`.
-   - `elnora_projects_list` — read, paginated.
-   - `elnora_projects_create` — write.
-   - `elnora_files_promote` — write (newly added in v1.0).
+   - `elnora_tasks_list` — read, paginated.
+   - `elnora_folders_create` — write, needs `files:write`.
+   - `elnora_files_promote` — write, needs `files:write`.
 
 ## 5. Run the live audit
 
@@ -75,8 +75,8 @@ claude mcp add elnora --transport http --scope user \
   http://localhost:3000/mcp --header "X-API-Key: <your-key>"
 ```
 
-In a Claude Code session ask: "List my projects via the elnora MCP server."
-Verify the tool that gets called is `elnora_projects_list` and it returns
+In a Claude Code session ask: "List my tasks via the elnora MCP server."
+Verify the tool that gets called is `elnora_tasks_list` and it returns
 real data.
 
 ## 7. Teardown

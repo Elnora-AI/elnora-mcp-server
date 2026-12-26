@@ -14,6 +14,12 @@ export interface BoundedBytesResult {
   sizeBytes: number;
 }
 
+/** Response shape returned by GET /api/v1/files/{id}/content. */
+export interface FileContentResponse {
+  downloadUrl: string;
+  versionId: string;
+}
+
 async function readStreamBounded(
   stream: Readable,
   headers: Record<string, string>,
@@ -457,8 +463,8 @@ export class ElnoraApiClient {
     return this.post(`/tasks/${taskId}/messages`, body, { timeout: LONG_REQUEST_TIMEOUT_MS });
   }
 
-  async getFileContent(fileId: string): Promise<{ content: string; name: string; fileType: string }> {
-    return this.get(`/files/${fileId}/content`);
+  async getFileContent(fileId: string): Promise<FileContentResponse> {
+    return this.get<FileContentResponse>(`/files/${fileId}/content`);
   }
 
   async uploadFile(name: string, content: string, fileType?: string): Promise<unknown> {

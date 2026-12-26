@@ -91,11 +91,12 @@ export function registerTaskTools(
             const response = await client.sendMessage(task.id, trimmedMessage, fileRefs);
             return { content: [{ type: "text" as const, text: JSON.stringify({ ...task, initialResponse: response }) }] };
           } catch (msgError) {
+            const detail = handleApiError(msgError).replace(/^Error:\s*/, "").replace(/\.$/, "");
             return {
               content: [{
                 type: "text" as const,
                 text: JSON.stringify({
-                  error: `Task created but initial message failed: ${msgError instanceof Error ? msgError.message : String(msgError)}. Retry with elnora_tasks_send.`,
+                  error: `Task created but initial message failed: ${detail}. Retry with elnora_tasks_send.`,
                   taskId: task.id,
                 }),
               }],
@@ -278,7 +279,7 @@ export function registerTaskTools(
     "elnora_tasks_attachmentContent",
     {
       title: "elnora_tasks_attachmentContent",
-      description: "Get the content of a file attached to a task (requires tasks:read and files:read).",
+      description: "Get a presigned download URL ({ downloadUrl }) for a file attached to a task (requires tasks:read and files:read).",
       inputSchema: {
         taskId: z.string().uuid().describe("Task UUID"),
         attachmentId: z.string().uuid().describe("Attachment or referenced file UUID"),

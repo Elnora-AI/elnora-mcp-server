@@ -128,7 +128,8 @@ export function registerFileTools(
     "elnora_files_content",
     {
       title: "elnora_files_content",
-      description: "Get the text content of a text-based file.",
+      description:
+        "Get a presigned download URL and current versionId ({ downloadUrl, versionId }) for a file. To retrieve file contents inline over MCP, use elnora_files_download.",
       inputSchema: {
         fileId: z.string().uuid().describe("File UUID"),
         ...OUTPUT_OPTIONS_SCHEMA,
@@ -273,7 +274,13 @@ export function registerFileTools(
         const endpoint = folderId ? `/folders/${folderId}/files/upload` : "/files/upload";
         const init = await client.post<{ fileId: string; versionId: string; uploadUrl: string }>(endpoint, initBody);
         if (!init?.fileId || !init?.versionId || !init?.uploadUrl) {
-          return { content: [{ type: "text" as const, text: `Error: Upload initiation returned incomplete response: ${JSON.stringify(init)}` }], isError: true };
+          return {
+            content: [{
+              type: "text" as const,
+              text: "Error: Upload initiation returned an incomplete response (missing fileId, versionId, or uploadUrl).",
+            }],
+            isError: true,
+          };
         }
         await client.putPresignedBytes(init.uploadUrl, bytes, mime);
         const confirmed = await client.post(`/files/${init.fileId}/upload/confirm`, undefined, { params: { versionId: init.versionId } });
@@ -591,7 +598,7 @@ export function registerFileTools(
     "elnora_files_versionContent",
     {
       title: "elnora_files_versionContent",
-      description: "Get the raw content of a specific file version.",
+      description: "Get a presigned download URL ({ downloadUrl }) for a specific file version.",
       inputSchema: {
         fileId: z.string().uuid().describe("File UUID"),
         versionId: z.string().uuid().describe("Version UUID"),
@@ -1018,7 +1025,7 @@ export function registerFileTools(
     "elnora_files_run",
     {
       title: "elnora_files_run",
-      description: "Execute a script/code file inside a task's E2B sandbox (requires files:write and messages:write).",
+      description: "Execute a script/code file inside a task's isolated sandbox (requires files:write and messages:write).",
       inputSchema: {
         fileId: z.string().uuid().describe("Code file UUID"),
         taskId: z.string().uuid().describe("Task UUID providing the sandbox"),
