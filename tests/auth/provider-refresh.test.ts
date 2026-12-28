@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { InvalidGrantError, InvalidTokenError, ServerError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { InvalidGrantError, InvalidScopeError, InvalidTokenError, ServerError, TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { ElnoraOAuthProvider } from "../../src/auth/provider.js";
 import { InMemoryTokenStore } from "../../src/auth/in-memory-token-store.js";
 import { InMemoryClientsStore } from "../../src/auth/clients-store.js";
 import type { ElnoraConfig } from "../../src/types.js";
 import { FakePlatform, httpError, networkError, rejectedRefresh } from "../helpers/fake-platform.js";
+import { normalizeScopes, RETIRED_SCOPES } from "../../src/constants.js";
+import { PREVIOUS_SCOPES, startConsentedAuthorization } from "./consent-test-utils.js";
 
 vi.mock("axios", () => ({
   default: {
@@ -51,21 +53,17 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-/** Run authorize → platform callback, as a client signing in, up to the code exchange. */
+/** Run authorize → consent → platform callback, as a client signing in, up to the code exchange. */
 async function startSignIn() {
   const registered = await provider.clientsStore.registerClient!({ redirect_uris: ["http://localhost:3000/callback"] });
   const client = { client_id: registered.client_id, redirect_uris: ["http://localhost:3000/callback"] };
-  const redirect = vi.fn();
-  const cookie = vi.fn();
-  await provider.authorize(
+  const flow = await startConsentedAuthorization(
+    provider,
     client,
     { codeChallenge: "challenge", redirectUri: "http://localhost:3000/callback", scopes: ["tasks:read"] },
-    { redirect, cookie, clearCookie: vi.fn() } as never,
   );
-  const login = new URL(redirect.mock.calls[0][0]);
-  const mcpCode = login.searchParams.get("mcp_code")!;
-  await provider.handlePlatformCallback(mcpCode, "platform-code", login.searchParams.get("state")!, cookie.mock.calls[0][1]);
-  return { client, mcpCode };
+  await provider.handlePlatformCallback(flow.mcpCode, "platform-code", flow.platformState, flow.binding);
+  return { client, mcpCode: flow.mcpCode };
 }
 
 /** Run authorize → platform callback → code exchange, as a client signing in. */
@@ -158,6 +156,71 @@ describe("refresh renews the platform token pair", () => {
   });
 });
 
+describe("refresh with a scope list", () => {
+  /** A signed-in client whose stored grant holds exactly these scope names. */
+  async function signInHolding(scopes: string[]) {
+    const { client, tokens } = await signIn();
+    const record = (await store.getTokenRecord(tokens.access_token))!;
+    await store.setTokenRecord(tokens.access_token, { ...record, scopes }, 3600);
+    return { client, tokens };
+  }
+
+  it("accepts the previous scope list after a new sign-in", async () => {
+    const { client, tokens } = await signInHolding(normalizeScopes(PREVIOUS_SCOPES));
+
+    const renewed = await provider.exchangeRefreshToken(client, tokens.refresh_token!, PREVIOUS_SCOPES);
+
+    expect(renewed.scope!.split(" ")).toEqual(normalizeScopes(PREVIOUS_SCOPES));
+    expect(renewed.scope!.split(" ").filter((scope) => RETIRED_SCOPES.has(scope))).toEqual([]);
+    expect((await store.getTokenRecord(renewed.access_token))!.scopes).toEqual(normalizeScopes(PREVIOUS_SCOPES));
+  });
+
+  it("accepts the previous scope list again and again", async () => {
+    const { client, tokens } = await signInHolding(PREVIOUS_SCOPES);
+
+    const first = await provider.exchangeRefreshToken(client, tokens.refresh_token!, PREVIOUS_SCOPES);
+    const second = await provider.exchangeRefreshToken(client, first.refresh_token!, PREVIOUS_SCOPES);
+    expect(second.access_token).toBeDefined();
+  });
+
+  it("accepts the legacy names the client first asked for", async () => {
+    const { client, tokens } = await signInHolding(["files:read"]);
+
+    const renewed = await provider.exchangeRefreshToken(client, tokens.refresh_token!, ["folders:read"]);
+    expect(renewed.scope).toBe("files:read");
+  });
+
+  it("names the granted scopes when the client sends none, without retired names", async () => {
+    const { client, tokens } = await signInHolding(["folders:read", "projects:read"]);
+
+    const renewed = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+    expect(renewed.scope).toBe("files:read");
+    await expect(provider.exchangeRefreshToken(client, renewed.refresh_token!, renewed.scope!.split(" "))).resolves.toBeDefined();
+  });
+
+  it.each([
+    ["a new name", ["files:read"], ["files:read", "files:write"]],
+    ["a legacy name for a wider scope", ["files:read"], ["folders:write"]],
+    ["a legacy name that stands for more than was granted", ["files:read"], ["search:read"]],
+    ["an unknown name", ["files:read"], ["files:read", "evil:scope"]],
+  ])("still refuses a wider scope (%s)", async (_case, held, asked) => {
+    const { client, tokens } = await signInHolding(held);
+
+    const attempt = provider.exchangeRefreshToken(client, tokens.refresh_token!, asked);
+    await expect(attempt).rejects.toBeInstanceOf(InvalidScopeError);
+    await expect(attempt).rejects.toThrow("Scope escalation not allowed");
+    expect(platform.presentedRefreshTokens()).toEqual([]);
+  });
+
+  it("refuses only retired names with invalid_scope", async () => {
+    const { client, tokens } = await signInHolding(PREVIOUS_SCOPES);
+
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!, ["projects:read"])).rejects.toBeInstanceOf(InvalidScopeError);
+    expect(platform.presentedRefreshTokens()).toEqual([]);
+    expect(await grantExists(tokens.access_token, tokens.refresh_token!)).toBe(true);
+  });
+});
+
 describe("refresh when the platform refuses the platform refresh token", () => {
   it.each([
     "Invalid refresh token.",
@@ -199,13 +262,52 @@ describe("refresh when the platform refuses the platform refresh token", () => {
     await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(InvalidGrantError);
   });
 
-  it("returns invalid_grant for a grant that holds no platform refresh token", async () => {
+  it("returns invalid_grant for a grant that holds no platform refresh token and tombstones its grantId", async () => {
     const { client, tokens } = await signIn();
     const record = (await store.getTokenRecord(tokens.access_token))!;
+    const grantId = record.grantId!;
     await store.setTokenRecord(tokens.access_token, { ...record, platformRefreshToken: undefined }, 3600);
 
     await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(InvalidGrantError);
     expect(await grantExists(tokens.access_token, tokens.refresh_token!)).toBe(false);
+    expect(await store.isGrantRevoked(grantId)).toBe(true);
+  });
+
+  it("tombstones grantId on upstream 400 invalid_grant rejection so no concurrent rotation or access token survives", async () => {
+    // 1. exchangeRefreshToken path
+    const { client, tokens } = await signIn();
+    const record = (await store.getTokenRecord(tokens.access_token))!;
+    const grantId = record.grantId!;
+    platform.failNext(rejectedRefresh("Refresh token has been revoked."));
+
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(InvalidGrantError);
+    expect(await store.isGrantRevoked(grantId)).toBe(true);
+    expect(await grantExists(tokens.access_token, tokens.refresh_token!)).toBe(false);
+    expect(
+      await store.rotateGrantAtomically(
+        tokens.access_token,
+        tokens.refresh_token!,
+        grantId,
+        { ...record, accessToken: "concurrent-at", refreshToken: "concurrent-rt" },
+        3600,
+      ),
+    ).toBe(false);
+    expect(await store.getTokenRecord("concurrent-at")).toBeUndefined();
+
+    // 2. in-place renewal (verifyAccessToken) path
+    const second = await signIn();
+    const secondRecord = (await store.getTokenRecord(second.tokens.access_token))!;
+    const secondGrantId = secondRecord.grantId!;
+    platform.expireAccessTokens();
+    platform.intercept((proceed) => proceed()); // validation returns valid:false
+    platform.failNext(rejectedRefresh("Access to this organization has ended."));
+
+    await expect(provider.verifyAccessToken(second.tokens.access_token)).rejects.toBeInstanceOf(InvalidTokenError);
+    expect(await store.isGrantRevoked(secondGrantId)).toBe(true);
+    expect(await grantExists(second.tokens.access_token, second.tokens.refresh_token!)).toBe(false);
+    await expect(
+      provider.exchangeRefreshToken(second.client, second.tokens.refresh_token!),
+    ).rejects.toBeInstanceOf(InvalidGrantError);
   });
 });
 
@@ -239,29 +341,37 @@ describe("refresh when the platform cannot renew right now", () => {
     ["a 400 without an OAuth error", httpError(400, { title: "Bad Request", status: 400 })],
     ["an unsupported grant type", httpError(400, { error: "unsupported_grant_type" })],
     ["refused client credentials", httpError(401, { error: "invalid_client", error_description: "Invalid client_secret." })],
-    ["a client id that does not match", rejectedRefresh("Client ID mismatch.")],
     ["a platform fault", httpError(500, { error: "server_error", error_description: "The token request could not be completed." })],
     ["a known description on a 401", httpError(401, { error: "invalid_grant", error_description: "Invalid refresh token." })],
     ["a known description with another error code", httpError(400, { error: "invalid_request", error_description: "Invalid refresh token." })],
-  ])("returns a retryable server error and keeps the grant on %s", async (_case, error) => {
+  ])("returns a retryable temporarily_unavailable error and keeps the grant on %s", async (_case, error) => {
     const { client, tokens } = await signIn();
     platform.failNext(error);
 
-    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(ServerError);
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(TemporarilyUnavailableError);
     expect(await grantExists(tokens.access_token, tokens.refresh_token!)).toBe(true);
 
     const retried = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
     expect(await provider.getPlatformToken(retried.access_token)).toBe("platform-access-2");
   });
 
+  it("returns a server error, which opens a new sign-in, and keeps the grant when the platform reports a client id that does not match", async () => {
+    const { client, tokens } = await signIn();
+    platform.failNext(rejectedRefresh("Client ID mismatch."));
+
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(ServerError);
+    expect(await grantExists(tokens.access_token, tokens.refresh_token!)).toBe(true);
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).resolves.toBeDefined();
+  });
+
   it.each([
     ["no access token", { refresh_token: "r", expires_in: 3600 }],
     ["an empty access token", { access_token: "", refresh_token: "r", expires_in: 3600 }],
-  ])("returns a retryable server error when the platform answers with %s", async (_case, data) => {
+  ])("returns a retryable temporarily_unavailable error when the platform answers with %s", async (_case, data) => {
     const { client, tokens } = await signIn();
     platform.intercept(async () => ({ data }));
 
-    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(ServerError);
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(TemporarilyUnavailableError);
     expect(await grantExists(tokens.access_token, tokens.refresh_token!)).toBe(true);
   });
 
@@ -272,7 +382,7 @@ describe("refresh when the platform cannot renew right now", () => {
       throw new Error("store unavailable");
     }).mockImplementation(setRefreshIndex);
 
-    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow("store unavailable");
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(TemporarilyUnavailableError);
     const kept = (await store.getTokenRecord(tokens.access_token))!;
     expect([kept.platformToken, kept.platformRefreshToken]).toEqual(["platform-access-2", "platform-refresh-2"]);
     later(5 * 60 * 1000);
@@ -289,7 +399,7 @@ describe("refresh when the platform cannot renew right now", () => {
       throw networkError("ECONNABORTED");
     });
 
-    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(ServerError);
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(TemporarilyUnavailableError);
     await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(InvalidGrantError);
   });
 
@@ -318,6 +428,79 @@ describe("concurrent use of one grant", () => {
     await expect(provider.exchangeRefreshToken(client, winner.refresh_token!)).resolves.toBeDefined();
   });
 
+  it("refuses a second refresh while the first one stores the renewed tokens, and the first one's grant keeps working", async () => {
+    const { client, tokens } = await signIn();
+    const otherInstance = new ElnoraOAuthProvider(config, store, new InMemoryClientsStore());
+    const update = store.updateTokenRecordIfExists.bind(store);
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    let second: Promise<unknown> | undefined;
+    vi.spyOn(store, "updateTokenRecordIfExists").mockImplementationOnce(async (...args) => {
+      const stored = await update(...args);
+      let answered!: () => void;
+      const platformAnswered = new Promise<void>((resolve) => (answered = resolve));
+      platform.intercept(async (proceed) => {
+        const response = await proceed();
+        answered();
+        await released;
+        return response;
+      });
+      second = otherInstance.exchangeRefreshToken(client, tokens.refresh_token!).catch((error: unknown) => error);
+      await Promise.race([platformAnswered, second]);
+      return stored;
+    });
+
+    const first = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+    release();
+
+    expect(await second).toBeInstanceOf(TemporarilyUnavailableError);
+    await expect(provider.exchangeRefreshToken(client, first.refresh_token!)).resolves.toBeDefined();
+  });
+
+  it("does not revoke the grant when a second refresh comes while the platform's answer to the first is on its way", async () => {
+    const { client, tokens } = await signIn();
+    const otherInstance = new ElnoraOAuthProvider(config, store, new InMemoryClientsStore());
+    let second: unknown;
+    platform.intercept(async (proceed) => {
+      const response = await proceed();
+      second = await otherInstance.exchangeRefreshToken(client, tokens.refresh_token!).catch((error: unknown) => error);
+      return response;
+    });
+
+    const first = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+
+    expect(second).toBeInstanceOf(TemporarilyUnavailableError);
+    await expect(provider.verifyAccessToken(first.access_token)).resolves.toMatchObject({ token: first.access_token });
+  });
+
+  it("does not revoke the grant when a tool call wants to renew it while the platform's answer to a refresh is on its way", async () => {
+    const { client, tokens } = await signIn();
+    platform.expireAccessTokens();
+    let toolCall: unknown;
+    platform.intercept(async (proceed) => {
+      const response = await proceed();
+      toolCall = await provider.verifyAccessToken(tokens.access_token).catch((error: unknown) => error);
+      return response;
+    });
+
+    const renewed = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+
+    expect(toolCall).toBeInstanceOf(InvalidTokenError);
+    await expect(provider.verifyAccessToken(renewed.access_token)).resolves.toMatchObject({ token: renewed.access_token });
+  });
+
+  it("keeps the grant when a store read fails right after the platform renewed it", async () => {
+    const { client, tokens } = await signIn();
+    platform.intercept(async (proceed) => {
+      const response = await proceed();
+      vi.spyOn(store, "getRefreshIndex").mockRejectedValueOnce(new Error("store unavailable"));
+      return response;
+    });
+
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(TemporarilyUnavailableError);
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).resolves.toBeDefined();
+  });
+
   it("keeps the session when parallel requests all find the platform token expired", async () => {
     const { client, tokens } = await signIn();
     platform.expireAccessTokens();
@@ -339,7 +522,7 @@ describe("concurrent use of one grant", () => {
       return proceed();
     });
 
-    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(ServerError);
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(TemporarilyUnavailableError);
     expect(await grantExists(tokens.access_token, tokens.refresh_token!)).toBe(true);
     await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).resolves.toBeDefined();
   });
@@ -456,6 +639,111 @@ describe("concurrent use of one grant", () => {
     await expect(otherRequest).resolves.toMatchObject({ token: tokens.access_token });
     expect(await grantExists(tokens.access_token, tokens.refresh_token!)).toBe(true);
   });
+
+  it("never tombstones the grant when a winning cross-instance in-place renewal stalls past the grace window before writing", async () => {
+    const { client, tokens } = await signIn();
+    const otherInstance = new ElnoraOAuthProvider(config, store, new InMemoryClientsStore());
+    const grantId = (await store.getTokenRecord(tokens.access_token))!.grantId!;
+    platform.expireAccessTokens();
+
+    let releaseWinnerWrite!: () => void;
+    const winnerReadyToWrite = new Promise<void>((resolve) => {
+      const origUpdate = store.updateTokenRecordIfExists.bind(store);
+      vi.spyOn(store, "updateTokenRecordIfExists").mockImplementationOnce(async (...args) => {
+        resolve();
+        await new Promise<void>((r) => {
+          releaseWinnerWrite = r;
+        });
+        return origUpdate(...args);
+      });
+    });
+
+    // Instance A validates + wins platform renewal, then pauses right before persisting to store.
+    const winner = provider.verifyAccessToken(tokens.access_token);
+    await winnerReadyToWrite;
+
+    // Instance B validates + loses platform renewal (400 invalid_grant, waits 250ms grace window,
+    // still sees old platformRefreshToken, reaches revokeRejectedGrant). Because Instance A holds an
+    // active inPlaceOwner lease on grant-state, Instance B MUST NOT tombstone the grant!
+    const loser = otherInstance.verifyAccessToken(tokens.access_token);
+    await expect(loser).rejects.toBeInstanceOf(InvalidTokenError);
+    expect(await store.isGrantRevoked(grantId)).toBe(false);
+
+    // Instance A finishes writing and the grant stays 100% alive for subsequent refreshes.
+    releaseWinnerWrite();
+    await expect(winner).resolves.toMatchObject({ token: tokens.access_token });
+    expect(await store.isGrantRevoked(grantId)).toBe(false);
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).resolves.toBeDefined();
+  });
+
+  it("asks a refresh to retry while another instance stores the renewal that used the same token", async () => {
+    const { client, tokens } = await signIn();
+    const otherInstance = new ElnoraOAuthProvider(config, store, new InMemoryClientsStore());
+    platform.expireAccessTokens();
+    let storeRenewal!: () => void;
+    const renewed = new Promise<void>((resolve) => {
+      const update = store.updateTokenRecordIfExists.bind(store);
+      vi.spyOn(store, "updateTokenRecordIfExists").mockImplementationOnce(async (...args) => {
+        resolve();
+        await new Promise<void>((r) => (storeRenewal = r));
+        return update(...args);
+      });
+    });
+    const toolCall = provider.verifyAccessToken(tokens.access_token);
+    await renewed;
+
+    await expect(otherInstance.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(TemporarilyUnavailableError);
+
+    storeRenewal();
+    await expect(toolCall).resolves.toMatchObject({ token: tokens.access_token });
+    await expect(otherInstance.exchangeRefreshToken(client, tokens.refresh_token!)).resolves.toBeDefined();
+  });
+
+  it("never tombstones the grant when another instance advances platformRefreshToken right before revokeRejectedGrant", async () => {
+    const { client, tokens } = await signIn();
+    const otherInstance = new ElnoraOAuthProvider(config, store, new InMemoryClientsStore());
+    const grantId = (await store.getTokenRecord(tokens.access_token))!.grantId!;
+    platform.expireAccessTokens();
+
+    // Instance B gets rejected on platform-refresh-1 with reason "expired" (skips grace wait),
+    // and right as Instance B acquires lockRefresh before revokeRejectedGrant, Instance A finishes
+    // renewing the grant to platform-refresh-2 via the real FakePlatform.
+    const origLock = store.lockRefresh.bind(store);
+    vi.spyOn(store, "lockRefresh").mockImplementationOnce(async (...args) => {
+      const lockId = await origLock(...args);
+      // Winner completes real platform renewal while Instance B is entering revokeRejectedGrant!
+      await provider.verifyAccessToken(tokens.access_token);
+      return lockId;
+    });
+
+    platform.intercept((p) => p()); // Instance B validates -> valid:false
+    platform.failNext(rejectedRefresh("Refresh token has expired."));
+
+    await expect(otherInstance.verifyAccessToken(tokens.access_token)).rejects.toBeInstanceOf(InvalidTokenError);
+    // Both revokeRejectedGrant's presentedPlatformRefreshToken guard AND atomic markGrantRevokedIfUnrotated
+    // MUST refuse to tombstone the renewed grant!
+    expect(await store.isGrantRevoked(grantId)).toBe(false);
+    expect(
+      await store.markGrantRevokedIfUnrotated(grantId, tokens.access_token, 3600, Date.now(), "platform-refresh-1"),
+    ).toBe(false);
+    expect(await store.isGrantRevoked(grantId)).toBe(false);
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).resolves.toBeDefined();
+  });
+
+  it("enforces owner-UUID CAS on InMemoryTokenStore.unlockRefresh", async () => {
+    const lockA = await store.lockRefresh("mem-rt-1", 60);
+    expect(typeof lockA).toBe("string");
+    expect(await store.lockRefresh("mem-rt-1", 60)).toBeNull();
+    await store.unlockRefresh("mem-rt-1", "wrong-owner");
+    expect(await store.lockRefresh("mem-rt-1", 60)).toBeNull();
+    await store.unlockRefresh("mem-rt-1", lockA!);
+    const lockB = await store.lockRefresh("mem-rt-1", 60);
+    expect(typeof lockB).toBe("string");
+    await store.unlockRefresh("mem-rt-1", lockA!);
+    expect(await store.lockRefresh("mem-rt-1", 60)).toBeNull();
+    await store.unlockRefresh("mem-rt-1", lockB!);
+    expect(await store.lockRefresh("mem-rt-1", 60)).not.toBeNull();
+  });
 });
 
 describe("in-place renewal on the /mcp path", () => {
@@ -515,6 +803,19 @@ describe("in-place renewal on the /mcp path", () => {
 
     await expect(provider.verifyAccessToken(tokens.access_token)).rejects.toBeInstanceOf(ServerError);
     expect(await grantExists(tokens.access_token, tokens.refresh_token!)).toBe(true);
+  });
+
+  it("does not spend the platform refresh token when the store is down, so the session works afterwards", async () => {
+    const { client, tokens } = await signIn();
+    platform.expireAccessTokens();
+    const outage = new Error("Connection is closed.");
+    vi.spyOn(store, "beginInPlaceRenewal").mockRejectedValueOnce(outage);
+    vi.spyOn(store, "updateTokenRecordIfExists").mockRejectedValueOnce(outage);
+
+    await expect(provider.verifyAccessToken(tokens.access_token)).rejects.toThrow("Connection is closed.");
+    expect(platform.presentedRefreshTokens()).toEqual([]);
+    vi.restoreAllMocks();
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).resolves.toBeDefined();
   });
 
   it("leaves the access token's expiry unchanged", async () => {

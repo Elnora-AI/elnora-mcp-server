@@ -5,6 +5,7 @@ import { ElnoraApiClient } from "../../src/services/elnora-api-client.js";
 const mockGet = vi.fn();
 const mockPost = vi.fn();
 const mockPut = vi.fn();
+const mockPatch = vi.fn();
 const mockDelete = vi.fn();
 
 vi.mock("axios", () => ({
@@ -13,8 +14,10 @@ vi.mock("axios", () => ({
       get: mockGet,
       post: mockPost,
       put: mockPut,
+      patch: mockPatch,
       delete: mockDelete,
     })),
+    isAxiosError: (error: unknown) => (error as { isAxiosError?: boolean } | null)?.isAxiosError === true,
   },
 }));
 
@@ -57,6 +60,14 @@ describe("ElnoraApiClient", () => {
       const headers = vi.mocked(axios.create).mock.calls[0][0]?.headers as Record<string, string>;
       expect(headers).not.toHaveProperty("Authorization");
     });
+  });
+
+  it.each(["get", "post", "put", "patch", "del"] as const)("rejects invalid paths before %s dispatch", async (method) => {
+    const client = new ElnoraApiClient({ apiUrl: "https://platform.elnora.ai/api/v1" }, "test");
+    for (const path of ["", "/items/..", "/items/%2e", "/items/%2F", "/items/%5C", "/items?limit=1", "/items#top", "/items/a b"]) {
+      await expect(client[method](path)).rejects.toThrow("Invalid Platform API path.");
+    }
+    for (const mock of [mockGet, mockPost, mockPut, mockDelete]) expect(mock).not.toHaveBeenCalled();
   });
 
   describe("redirects", () => {
@@ -149,6 +160,45 @@ describe("ElnoraApiClient", () => {
     });
   });
 
+  it.each([
+    ["get", mockGet],
+    ["post", mockPost],
+    ["put", mockPut],
+    ["patch", mockPatch],
+    ["del", mockDelete],
+  ] as const)("returns null for a 204 (%s)", async (method, mock) => {
+    mock.mockResolvedValueOnce({ status: 204, data: "" });
+    const client = new ElnoraApiClient({ apiUrl: "https://api.test.com" }, "token");
+
+    expect(await client[method]("/tasks/123")).toBeNull();
+  });
+
+  describe("rate limit", () => {
+    const rateLimited = () =>
+      Object.assign(new Error("Request failed with status code 429"), {
+        isAxiosError: true,
+        response: { status: 429, headers: { "retry-after": "0" }, data: {} },
+      });
+
+    it("retries a 429 by default", async () => {
+      mockGet.mockRejectedValueOnce(rateLimited()).mockResolvedValueOnce({ data: { ok: true } });
+      const client = new ElnoraApiClient({ apiUrl: "https://api.test.com" }, "token");
+
+      expect(await client.get("/tasks")).toEqual({ ok: true });
+      expect(mockGet).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not retry a 429 after stopOnRateLimit", async () => {
+      const error = rateLimited();
+      mockGet.mockRejectedValueOnce(error);
+      const client = new ElnoraApiClient({ apiUrl: "https://api.test.com" }, "token");
+      client.stopOnRateLimit();
+
+      await expect(client.get("/tasks")).rejects.toBe(error);
+      expect(mockGet).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe("sendMessage", () => {
     it("posts to /tasks/{id}/messages with long timeout", async () => {
       mockPost.mockResolvedValueOnce({ data: { response: "AI reply" } });
@@ -158,24 +208,19 @@ describe("ElnoraApiClient", () => {
 
       expect(mockPost).toHaveBeenCalledWith(
         "/tasks/task-id/messages",
-        { content: "Hello", fileIds: ["file-1"] },
+        { content: "Hello", referencedFileIds: ["file-1"] },
         { timeout: 120000, headers: {} },
       );
       expect(result).toEqual({ response: "AI reply" });
     });
-  });
 
-  describe("getFileContent", () => {
-    it("gets file content by ID", async () => {
-      mockGet.mockResolvedValueOnce({
-        data: { content: "# Protocol", name: "test.md", fileType: "text/markdown" },
-      });
+    it("posts the time zone with the message", async () => {
+      mockPost.mockResolvedValueOnce({ data: {} });
       const client = new ElnoraApiClient({ apiUrl: "https://api.test.com" }, "token");
 
-      const result = await client.getFileContent("file-id");
+      await client.sendMessage("task-id", "Hello", undefined, "Europe/Tallinn");
 
-      expect(mockGet).toHaveBeenCalledWith("/files/file-id/content", { params: {}, headers: {} });
-      expect(result).toEqual({ content: "# Protocol", name: "test.md", fileType: "text/markdown" });
+      expect(mockPost.mock.calls[0][1]).toEqual({ content: "Hello", clientTimeZone: "Europe/Tallinn" });
     });
   });
 

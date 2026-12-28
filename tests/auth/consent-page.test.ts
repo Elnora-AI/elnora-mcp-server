@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { escapeHtml, renderConsentPage, renderConsentErrorPage } from "../../src/auth/consent-page.js";
+import { SCOPE_DESCRIPTIONS } from "../../src/constants.js";
 
 describe("escapeHtml", () => {
   it("escapes the five HTML-significant characters", () => {
@@ -55,8 +56,13 @@ describe("renderConsentPage", () => {
 
   it("renders human-readable scope descriptions", () => {
     const html = renderConsentPage(base);
-    expect(html).toContain("View your tasks and their messages");
-    expect(html).toContain("View and download your files");
+    expect(html).toContain(SCOPE_DESCRIPTIONS["tasks:read"]);
+    expect(html).toContain(SCOPE_DESCRIPTIONS["files:read"]);
+  });
+
+  it("says that sending messages uses credits", () => {
+    const html = renderConsentPage({ ...base, scopes: ["messages:write"] });
+    expect(html).toContain("Send messages and run files in your tasks (uses credits)");
   });
 
   it("flags write scopes and shows a change-permission warning", () => {
@@ -69,6 +75,25 @@ describe("renderConsentPage", () => {
     const html = renderConsentPage(base);
     expect(html).not.toContain("Write access");
     expect(html).not.toContain("requesting permission to make changes");
+  });
+
+  it.each(["orgs:export", "audit:read", "secrets:read"])(
+    "labels a sensitive read scope as sensitive, not as write access (%s)",
+    (scope) => {
+      const html = renderConsentPage({ ...base, scopes: ["tasks:read", scope] });
+      expect(html).not.toContain("Write access");
+      expect(html).not.toContain("requesting permission to make changes");
+      expect(html.match(/<span class="tag-write">Sensitive<\/span>/g)).toHaveLength(1);
+      expect(html).toContain("This application is asking to read sensitive organization data.");
+    },
+  );
+
+  it("warns about changes when a request holds both a write and a sensitive read scope", () => {
+    const html = renderConsentPage({ ...base, scopes: ["tasks:write", "audit:read"] });
+    expect(html).toContain("requesting permission to make changes");
+    expect(html).not.toContain("asking to read sensitive organization data");
+    expect(html).toContain("Write access");
+    expect(html).toContain("Sensitive");
   });
 
   it("falls back to a generic label when the client provided no name", () => {

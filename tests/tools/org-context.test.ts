@@ -78,9 +78,7 @@ describe("Org context via X-Organization-Id header", () => {
     const registeredTools = (server as unknown as Record<string, Record<string, unknown>>)._registeredTools;
 
     const expectedTools = [
-      "elnora_projects_list",
-      "elnora_projects_get",
-      "elnora_projects_create",
+      "elnora_whoami",
       "elnora_tasks_list",
       "elnora_tasks_create",
       "elnora_search_tasks",
@@ -88,8 +86,17 @@ describe("Org context via X-Organization-Id header", () => {
       "elnora_search_all",
       "elnora_files_list",
       "elnora_files_create",
-      "elnora_folders_list",
+      "elnora_folders_roots",
       "elnora_folders_create",
+      "elnora_routines",
+      "elnora_skills",
+      "elnora_credits_usage",
+      "elnora_sources",
+      "elnora_connections",
+      "elnora_models",
+      "elnora_design",
+      "elnora_secrets",
+      "elnora_bulk",
     ];
 
     for (const toolName of expectedTools) {

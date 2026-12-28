@@ -3,7 +3,7 @@ import { createElnoraServer, RequestContext } from "../../src/server.js";
 import { ALL_SCOPES } from "../../src/constants.js";
 import type { ElnoraApiClient } from "../../src/services/elnora-api-client.js";
 
-// KB Access V2 sharing/move tools (ELN-977) must hit the closure-table controller
+// KB Access V2 sharing/move tools must hit the closure-table controller
 // paths with the right verb: share=POST, unshare=DELETE, shares=GET, move=PATCH.
 
 function makeServerWithSpyClient() {

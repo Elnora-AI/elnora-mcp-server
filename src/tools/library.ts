@@ -64,7 +64,7 @@ export function registerLibraryTools(
       description: "Create a folder in the organization library",
       inputSchema: {
         orgId: z.string().uuid().describe("Organization ID"),
-        name: z.string().min(1).max(255).describe("Folder name"),
+        name: z.string().min(1).max(100).describe("Folder name"),
         parent: z.string().uuid().optional().describe("Parent folder ID"),
 
         ...OUTPUT_OPTIONS_SCHEMA,
@@ -74,7 +74,7 @@ export function registerLibraryTools(
     withGuard("elnora_library_createFolder", getContext, async ({ orgId, name, parent }) => {
       try {
         const body: Record<string, string> = { name };
-        if (parent) body.parentId = parent;
+        if (parent) body.parentFolderId = parent;
         const result = await getClient().post(`/organizations/${orgId}/library/folders`, body);
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
       } catch (error) {
@@ -91,7 +91,7 @@ export function registerLibraryTools(
       inputSchema: {
         orgId: z.string().uuid().describe("Organization UUID"),
         folderId: z.string().uuid().describe("Folder UUID"),
-        name: z.string().min(1).max(255).describe("New name"),
+        name: z.string().min(1).max(100).describe("New name"),
 
         ...OUTPUT_OPTIONS_SCHEMA,
       },

@@ -106,6 +106,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((error) => {
-  console.error("Server error:", error);
+  console.error("Server error:", error instanceof Error ? error.stack : String(error));
   process.exit(1);
 });

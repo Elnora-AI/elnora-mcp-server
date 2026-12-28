@@ -1,9 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { InvalidGrantError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { ElnoraOAuthProvider } from "../../src/auth/provider.js";
 import { InMemoryTokenStore } from "../../src/auth/in-memory-token-store.js";
 import { InMemoryClientsStore } from "../../src/auth/clients-store.js";
 import type { ElnoraConfig } from "../../src/types.js";
 import { httpError, rejectedRefresh } from "../helpers/fake-platform.js";
+import { startConsentedAuthorization } from "./consent-test-utils.js";
 
 vi.mock("axios", () => ({
   default: {
@@ -45,17 +47,9 @@ async function issueTokens(provider: ElnoraOAuthProvider) {
     redirectUri: "http://localhost:3000/callback",
     scopes: ["tasks:read"],
   };
-  const redirectFn = vi.fn();
-  const cookieFn = vi.fn();
-  const res = { redirect: redirectFn, cookie: cookieFn, clearCookie: vi.fn() } as never;
-
-  await provider.authorize(client, params, res);
-  const redirectUrl = new URL(redirectFn.mock.calls[0][0]);
-  const mcpCode = redirectUrl.searchParams.get("mcp_code")!;
-
-  const platformState = redirectUrl.searchParams.get("state")!;
-  const browserBinding = cookieFn.mock.calls[0][1] as string;
-  await provider.handlePlatformCallback(mcpCode, "platform-auth-code", platformState, browserBinding);
+  const flow = await startConsentedAuthorization(provider, client, params);
+  const mcpCode = flow.mcpCode;
+  await provider.handlePlatformCallback(mcpCode, "platform-auth-code", flow.platformState, flow.binding);
 
   vi.mocked(axios.post).mockResolvedValueOnce({
     data: { access_token: "platform-token-123", refresh_token: "platform-refresh-token-123" },
@@ -66,12 +60,14 @@ async function issueTokens(provider: ElnoraOAuthProvider) {
 }
 
 describe("ElnoraOAuthProvider — advanced flows", () => {
+  let store: InMemoryTokenStore;
   let provider: ElnoraOAuthProvider;
 
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(axios.post).mockReset();
-    provider = new ElnoraOAuthProvider(config, new InMemoryTokenStore(), new InMemoryClientsStore());
+    store = new InMemoryTokenStore();
+    provider = new ElnoraOAuthProvider(config, store, new InMemoryClientsStore());
   });
 
   describe("verifyAccessToken", () => {
@@ -156,6 +152,53 @@ describe("ElnoraOAuthProvider — advanced flows", () => {
       expect(authInfo.token).toBe(tokens.access_token);
     });
 
+    it.each([
+      ["user_id", { valid: true, user_id: 42 }],
+      ["userId", { valid: true, userId: "42" }],
+    ])("verifyAccessToken returns the platform user id, also from the cache (%s)", async (_name, answer) => {
+      const { tokens } = await issueTokens(provider);
+      vi.mocked(axios.post).mockResolvedValueOnce({ data: answer });
+
+      expect((await provider.verifyAccessToken(tokens.access_token)).extra).toMatchObject({ userId: "42" });
+      const calls = vi.mocked(axios.post).mock.calls.length;
+      expect((await provider.verifyAccessToken(tokens.access_token)).extra).toMatchObject({ userId: "42" });
+      expect(vi.mocked(axios.post).mock.calls.length).toBe(calls);
+    });
+
+    it("returns AuthInfo with the user and the grant without leaking platformToken", async () => {
+      const { tokens, client } = await issueTokens(provider);
+
+      vi.mocked(axios.post).mockResolvedValueOnce({
+        data: { valid: true, userId: "user-42", organizationId: "org-99" },
+      });
+
+      const first = await provider.verifyAccessToken(tokens.access_token);
+      expect(first.clientId).toBe(client.client_id);
+      expect(first.extra).toEqual({ userId: "user-42", grantId: expect.any(String) });
+
+      // A validation-cache hit gives the same user and grant.
+      const cached = await provider.verifyAccessToken(tokens.access_token);
+      expect(cached.extra).toEqual(first.extra);
+
+      // Refresh rotation preserves the same grantId.
+      vi.mocked(axios.post).mockResolvedValueOnce(platformRenewal);
+      const rotated = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+      const rotatedRecord = await store.getTokenRecord(rotated.access_token);
+      expect(rotatedRecord?.grantId).toBe(first.extra?.grantId);
+    });
+
+    it("a validation does not undo a renewal that another request stored meanwhile", async () => {
+      const { tokens } = await issueTokens(provider);
+      const record = (await store.getTokenRecord(tokens.access_token))!;
+      vi.mocked(axios.post).mockImplementationOnce(async () => {
+        await store.setTokenRecord(tokens.access_token, { ...record, platformToken: "renewed", platformRefreshToken: "renewed-refresh" }, 3600);
+        return { data: { valid: true, userId: "user-42" } };
+      });
+
+      await provider.verifyAccessToken(tokens.access_token);
+      expect(await store.getTokenRecord(tokens.access_token)).toMatchObject({ platformToken: "renewed", platformRefreshToken: "renewed-refresh" });
+    });
+
     it("throws for expired token", async () => {
       const { tokens } = await issueTokens(provider);
 
@@ -185,6 +228,82 @@ describe("ElnoraOAuthProvider — advanced flows", () => {
       expect(newTokens.refresh_token).not.toBe(tokens.refresh_token);
       expect(newTokens.token_type).toBe("Bearer");
       expect(newTokens.expires_in).toBeLessThanOrEqual(3600 - 300);
+    });
+
+    it("aborts without minting tokens when the grant is revoked during the platform refresh", async () => {
+      const { tokens, client } = await issueTokens(provider);
+
+      let renewalStarted!: () => void;
+      let finishRenewal!: () => void;
+      const started = new Promise<void>((resolve) => { renewalStarted = resolve; });
+      const gate = new Promise<void>((resolve) => { finishRenewal = resolve; });
+      vi.mocked(axios.post).mockImplementationOnce(async () => {
+        renewalStarted();
+        await gate;
+        return platformRenewal;
+      });
+
+      const exchange = provider.exchangeRefreshToken(client, tokens.refresh_token!);
+      await started;
+
+      // Revocation deletes the refresh index first. When the platform answer then arrives, the exchange
+      // must notice that the grant is gone instead of minting replacement MCP tokens.
+      await provider.revokeToken(client, { token: tokens.refresh_token!, token_type_hint: "refresh_token" });
+      finishRenewal();
+
+      await expect(exchange).rejects.toBeInstanceOf(InvalidGrantError);
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow("Invalid refresh token");
+    });
+
+    it("blocks and purges replacement tokens when revokeToken races during the refresh handoff write", async () => {
+      const { tokens, client } = await issueTokens(provider);
+      vi.mocked(axios.post).mockResolvedValueOnce(platformRenewal);
+
+      let mintedAccessToken: string | undefined;
+      const origSetRefreshIndex = store.setRefreshIndex.bind(store);
+      vi.spyOn(store, "setRefreshIndex").mockImplementationOnce(async (refreshToken, accessToken, ttl) => {
+        mintedAccessToken = accessToken;
+        // Concurrent revocation arrives right in the middle of persisting the rotated tokens.
+        await provider.revokeToken(client, { token: tokens.access_token, token_type_hint: "access_token" });
+        return origSetRefreshIndex(refreshToken, accessToken, ttl);
+      });
+
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(InvalidGrantError);
+      expect(mintedAccessToken).toBeDefined();
+      expect(await store.getTokenRecord(mintedAccessToken!)).toBeUndefined();
+      await expect(provider.verifyAccessToken(mintedAccessToken!)).rejects.toThrow("Invalid access token");
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow("Invalid refresh token");
+    });
+
+    it("purges newly rotated tokens when revokeToken races between atomic swap and old-access cleanup", async () => {
+      const { tokens, client } = await issueTokens(provider);
+      vi.mocked(axios.post).mockResolvedValueOnce(platformRenewal);
+
+      const origDeleteTokenRecord = store.deleteTokenRecord.bind(store);
+      vi.spyOn(store, "deleteTokenRecord").mockImplementationOnce(async (accessToken) => {
+        // Concurrent revocation of the old access token hits right after the swap committed.
+        await provider.revokeToken(client, { token: tokens.access_token, token_type_hint: "access_token" });
+        return origDeleteTokenRecord(accessToken);
+      });
+
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(InvalidGrantError);
+      await expect(provider.verifyAccessToken(tokens.access_token)).rejects.toThrow("Invalid access token");
+      await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toThrow("Invalid refresh token");
+    });
+
+    it("invalidates rotated tokens when a concurrent revokeToken arrives with the just-rotated old token", async () => {
+      const { tokens, client } = await issueTokens(provider);
+      vi.mocked(axios.post).mockResolvedValueOnce(platformRenewal);
+
+      const rotated = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
+
+      // Revocation of the old refresh/access token arrives just after rotation committed;
+      // the shared grant family tombstone invalidates the newly minted tokens immediately.
+      await provider.revokeToken(client, { token: tokens.refresh_token!, token_type_hint: "refresh_token" });
+
+      await expect(provider.verifyAccessToken(rotated.access_token)).rejects.toThrow("Access token has been revoked");
+      expect(await provider.getPlatformToken(rotated.access_token)).toBeUndefined();
+      await expect(provider.exchangeRefreshToken(client, rotated.refresh_token!)).rejects.toBeInstanceOf(InvalidGrantError);
     });
 
     it("invalidates old refresh token after rotation", async () => {
@@ -247,19 +366,12 @@ describe("ElnoraOAuthProvider — advanced flows", () => {
         redirectUri: "http://localhost:3000/callback",
         scopes: ["tasks:read"],
       };
-      const redirectFn = vi.fn();
-      const cookieFn = vi.fn();
-      const res = { redirect: redirectFn, cookie: cookieFn, clearCookie: vi.fn() } as never;
+      const flow = await startConsentedAuthorization(provider, client, params);
+      const mcpCode = flow.mcpCode;
 
-      await provider.authorize(client, params, res);
-      const redirectUrl = new URL(redirectFn.mock.calls[0][0]);
-      const mcpCode = redirectUrl.searchParams.get("mcp_code")!;
-      const platformState = redirectUrl.searchParams.get("state")!;
-      const browserBinding = cookieFn.mock.calls[0][1] as string;
+      await provider.handlePlatformCallback(mcpCode, "platform-code-1", flow.platformState, flow.binding);
 
-      await provider.handlePlatformCallback(mcpCode, "platform-code-1", platformState, browserBinding);
-
-      await expect(provider.handlePlatformCallback(mcpCode, "platform-code-2", platformState, browserBinding)).rejects.toThrow(
+      await expect(provider.handlePlatformCallback(mcpCode, "platform-code-2", flow.platformState, flow.binding)).rejects.toThrow(
         "Authorization callback already processed",
       );
     });
@@ -392,7 +504,7 @@ describe("ElnoraOAuthProvider — advanced flows", () => {
       expect(await provider.getPlatformToken(tokens.access_token)).toBe("platform-token-123");
     });
 
-    it("uses refreshed platform token on subsequent validation", async () => {
+    it("the call after an in-place renewal asks the platform again and gets the user id", async () => {
       const { tokens } = await issueTokens(provider);
 
       // First call: platform token expired, refresh succeeds
@@ -400,12 +512,14 @@ describe("ElnoraOAuthProvider — advanced flows", () => {
       vi.mocked(axios.post).mockResolvedValueOnce({
         data: { access_token: "new-platform-token", refresh_token: "new-refresh" },
       });
-
       await provider.verifyAccessToken(tokens.access_token);
 
-      // Second call: should use cached validation (no platform call needed)
+      // Second call: the renewal named no user, so the platform is asked about the new token
+      vi.mocked(axios.post).mockResolvedValueOnce({ data: { valid: true, user_id: 42 } });
       const authInfo = await provider.verifyAccessToken(tokens.access_token);
       expect(authInfo.token).toBe(tokens.access_token);
+      expect(authInfo.extra).toMatchObject({ userId: "42" });
+      expect(vi.mocked(axios.post)).toHaveBeenLastCalledWith(config.tokenValidationUrl, { token: "new-platform-token" }, expect.anything());
     });
 
     it("getPlatformToken returns refreshed token after refresh", async () => {

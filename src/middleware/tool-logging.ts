@@ -61,19 +61,101 @@ function sanitizeLogValue(value: string): string {
  * Keep keys and value types visible for debugging, but mask actual content
  * for fields that might contain user data.
  */
-const REDACT_CONTENT_KEYS = new Set(["content", "message", "description", "initial_message", "query"]);
-const REDACT_PII_KEYS = new Set(["email", "first_name", "last_name", "token", "platformToken", "platformRefreshToken", "refresh_token", "client_secret", "apiKey"]);
-const REDACT_ARRAY_KEYS = new Set(["file_ids", "context_file_ids", "scopes"]);
+const REDACT_CONTENT_KEYS = new Set([
+  "content",
+  "message",
+  "description",
+  "initialmessage",
+  "query",
+  "q",
+  "data",
+  "instructions",
+  "queryspec",
+  "params",
+  "paramsjson",
+  "checksjson",
+  "note",
+  "commandhint",
+  "code",
+]);
+const REDACT_PII_KEYS = new Set([
+  "email",
+  "firstname",
+  "lastname",
+  "token",
+  "platformtoken",
+  "platformrefreshtoken",
+  "refreshtoken",
+  "clientsecret",
+  "apikey",
+  "headers",
+  "headersjson",
+  "secret",
+  "secretid",
+  "password",
+  "authorization",
+  "xservicekey",
+  "servicekey",
+  "link",
+  "url",
+  "reason",
+]);
+const REDACT_ARRAY_KEYS = new Set([
+  "fileids",
+  "contextfileids",
+  "scopes",
+  "edits",
+  "items",
+  "ids",
+  "files",
+  "filepaths",
+  "allowedtools",
+  "uploads",
+  "ops",
+  "checks",
+  "unsharepairs",
+]);
+
+/** Parameters with a fixed set of values. */
+const CLEAR_KEYS = new Set([
+  "action",
+  "scope",
+  "role",
+  "status",
+  "encoding",
+  "language",
+  "visibility",
+  "type",
+  "range",
+  "granularity",
+  "metric",
+  "triggerkind",
+  "narrowto",
+]);
+const PLAIN_TOKEN = /^[A-Za-z0-9_.:-]{1,64}$/;
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/** Titles, names and file names can be confidential, so only ids and fixed values are logged in clear. */
+function isLoggable(normalizedKey: string, value: string): boolean {
+  return (normalizedKey.endsWith("id") || CLEAR_KEYS.has(normalizedKey) || UUID.test(value)) && PLAIN_TOKEN.test(value);
+}
 
 function sanitizeParams(params: Record<string, unknown>): Record<string, unknown> {
   const sanitized: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(params)) {
-    if (REDACT_CONTENT_KEYS.has(key)) {
-      sanitized[key] = typeof value === "string" ? `[${value.length} chars]` : typeof value;
-    } else if (REDACT_PII_KEYS.has(key)) {
+    const normalizedKey = key.toLowerCase().replaceAll("_", "");
+    if (REDACT_CONTENT_KEYS.has(normalizedKey)) {
+      sanitized[key] = typeof value === "string" ? `[${value.length} chars]` : Array.isArray(value) ? `[${value.length} items]` : typeof value;
+    } else if (REDACT_PII_KEYS.has(normalizedKey)) {
       sanitized[key] = "[REDACTED]";
-    } else if (REDACT_ARRAY_KEYS.has(key)) {
+    } else if (REDACT_ARRAY_KEYS.has(normalizedKey)) {
       sanitized[key] = Array.isArray(value) ? `[${value.length} items]` : typeof value;
+    } else if (typeof value === "string") {
+      sanitized[key] = isLoggable(normalizedKey, value) ? value : `[${value.length} chars]`;
+    } else if (Array.isArray(value)) {
+      sanitized[key] = `[${value.length} items]`;
+    } else if (value !== null && typeof value === "object") {
+      sanitized[key] = "[object]";
     } else {
       sanitized[key] = value;
     }
