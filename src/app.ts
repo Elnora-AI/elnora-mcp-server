@@ -200,8 +200,8 @@ export function createApp(
     const bindingCookieName = authzBindingCookieName(config.publicUrl);
     const browserBinding = readSingleCookie(req.headers.cookie, bindingCookieName);
 
-    const sendError = (message: string) => {
-      res.status(400);
+    const sendError = (message: string, status = 400) => {
+      res.status(status);
       res.setHeader("Content-Security-Policy", CONSENT_CSP);
       res.type("html").send(renderConsentErrorPage(message));
     };
@@ -227,6 +227,11 @@ export function createApp(
       }
     } catch (err) {
       logAuthEvent("consent_failed", "unknown", { error: String(err) });
+      if (err instanceof TemporarilyUnavailableError) {
+        res.setHeader("Retry-After", "5");
+        sendError("Elnora is busy right now. Please reload this page in a few seconds to try again.", 503);
+        return;
+      }
       sendError("This authorization request could not be verified or has expired. Please start the connection again.");
     }
   });

@@ -137,6 +137,24 @@ describe("POST /oauth/consent", () => {
     expect(location.searchParams.get("error")).toBe("access_denied");
   });
 
+  it.each([
+    ["allow", "getSession"],
+    ["allow", "updateSession"],
+    ["deny", "getSession"],
+    ["deny", "deleteSession"],
+  ] as const)("answers a store outage (%s, %s) with a page that says to try again, and the same click works afterwards", async (decision, call) => {
+    const { mcpCode, cookie } = await startAuthorize();
+    vi.spyOn(store, call).mockRejectedValueOnce(new Error("Connection is closed."));
+
+    const outage = await postConsent({ decision, mcp_code: mcpCode }, cookie);
+    expect({ status: outage.status, retryAfter: outage.headers.get("retry-after") }).toEqual({ status: 503, retryAfter: "5" });
+    const page = await outage.text();
+    expect(page).toContain("reload this page");
+    expect(page).not.toContain("expired");
+
+    expect((await postConsent({ decision, mcp_code: mcpCode }, cookie)).status).toBe(302);
+  });
+
   it("an invalid decision returns a 400 HTML error", async () => {
     const { mcpCode, cookie } = await startAuthorize();
     const res = await postConsent({ decision: "maybe", mcp_code: mcpCode }, cookie);

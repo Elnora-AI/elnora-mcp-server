@@ -751,6 +751,7 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
       const claimB = await store.beginInPlaceRenewal(grantId, 30);
       expect(claimA).not.toBeNull();
       expect(claimB).not.toBeNull();
+      expect(await store.isRenewedInPlace(grantId)).toBe(true);
 
       // Another active in-place renewal prevents tombstoning.
       expect(
@@ -769,6 +770,7 @@ describe.skipIf(!REDIS_URL)("RedisTokenStore integration", () => {
         await store.markGrantRevokedIfUnrotated(grantId, rec.accessToken, 3600, Date.now(), "lt-plat-rt-1", claimB!),
       ).toBe(false);
       await store.endInPlaceRenewal(grantId, claimB!);
+      expect(await store.isRenewedInPlace(grantId)).toBe(false);
       expect(
         await store.markGrantRevokedIfUnrotated(grantId, rec.accessToken, 3600, Date.now(), "lt-plat-rt-2"),
       ).toBe(true);

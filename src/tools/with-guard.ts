@@ -1,3 +1,4 @@
+import { DEFAULT_SIGN_IN_SCOPES } from "../constants.js";
 import { RequestContext } from "../server.js";
 import { checkToolScopes, getRequiredScopesForCall, TOOL_SCOPES } from "./scope-guard.js";
 import { logToolInvocation } from "../middleware/tool-logging.js";
@@ -80,6 +81,7 @@ export function withGuard<T extends Record<string, unknown>>(
 }
 
 function insufficientScope(missing: readonly string[]) {
+  const askByName = missing.filter((scope) => !(DEFAULT_SIGN_IN_SCOPES as readonly string[]).includes(scope));
   return {
     content: [{
       type: "text" as const,
@@ -87,7 +89,9 @@ function insufficientScope(missing: readonly string[]) {
         `Error: Insufficient scope. This connection does not have ${missing.join(", ")}. ` +
         "API key: create a key with that scope in the Elnora web app. " +
         "Hosted (web) connectors are read-only: use an API key or a local client. " +
-        "Otherwise sign in again and allow it.",
+        (askByName.length > 0
+          ? `A normal sign-in leaves ${askByName.join(", ")} out: sign in with a client that asks for it by name.`
+          : "Otherwise sign in again and allow it."),
     }],
     isError: true,
   };

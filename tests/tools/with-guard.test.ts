@@ -48,6 +48,14 @@ describe("withGuard", () => {
     );
   });
 
+  it("does not send the user to a normal sign-in for a scope that it leaves out", () => {
+    const text = refuseHiddenTool("elnora_audit_list", {}, makeContext(["tasks:read"])).content[0].text;
+
+    expect(text).toContain("does not have audit:read.");
+    expect(text).toContain("A normal sign-in leaves audit:read out");
+    expect(text).not.toContain("sign in again and allow it");
+  });
+
   it("refuses a hidden tool that has no scope entry", () => {
     const result = refuseHiddenTool("elnora_unlisted", {}, makeContext([]));
 

@@ -48,6 +48,8 @@ export interface TokenStore {
   beginInPlaceRenewal(grantId: string, ttlSeconds: number): Promise<string | null>;
   /** Release an in-place renewal lease on `grantId` only if still owned by `claimId`. */
   endInPlaceRenewal(grantId: string, claimId: string): Promise<void>;
+  /** Whether an in-place renewal of `grantId` is running, on any instance. */
+  isRenewedInPlace(grantId: string): Promise<boolean>;
 
   // --- Grant family revocation & atomic rotation ---
   /** Mark a grant family as revoked (tombstone) so concurrent or in-flight refreshes cannot keep rotated tokens alive. */

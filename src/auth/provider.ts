@@ -68,7 +68,7 @@ function signInStoreUnavailable(error: unknown): never {
 type PlatformRenewal =
   | { kind: "renewed"; accessToken: string; refreshToken?: string; expiresIn?: number }
   | { kind: "rejected"; reason: string }
-  | { kind: "unavailable" };
+  | { kind: "unavailable"; clientIdMismatch?: boolean };
 
 /**
  * How long to wait, after the platform reports the platform refresh token as already used (or refuses it with an
@@ -95,7 +95,10 @@ const PLATFORM_INVALID_GRANT_REASONS = new Map([
   ["Access to this organization has ended.", "access_ended"],
 ]);
 
-/** Caused by this server's platform client id setting, not by the grant: retried, so grants issued under a former id fail until they expire. */
+/**
+ * Caused by this server's platform client id setting, not by the grant, so the grant stays. A grant issued under a former
+ * id never works again: its refresh answers server_error, which makes the MCP client library open a new sign-in.
+ */
 const PLATFORM_CLIENT_ID_MISMATCH = "Client ID mismatch.";
 
 /** Classify a failed platform token call (either grant), with details (including a `reason`) for the auth log. */
@@ -298,7 +301,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
    * Allow and Deny handlers so both enforce the identical same-user-agent gate.
    */
   private async loadConsentSession(mcpCode: string, browserBinding?: string | null): Promise<AuthorizationSession> {
-    const session = await this.store.getSession(mcpCode);
+    const session = await this.store.getSession(mcpCode).catch(signInStoreUnavailable);
     if (!session) {
       throw new Error("Invalid or expired authorization session");
     }
@@ -321,7 +324,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     if (session.platformCode !== undefined) {
       throw new Error("Authorization already processed");
     }
-    await this.store.updateSession(mcpCode, { consented: true });
+    await this.store.updateSession(mcpCode, { consented: true }).catch(signInStoreUnavailable);
     logAuthEvent("consent_granted", session.clientId, { redirectHost: redirectHostForLog(session.redirectUri) });
     return this.buildPlatformLoginUrl(mcpCode, session.platformState, session.scopes);
   }
@@ -343,7 +346,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     if (session.state) {
       redirectUrl.searchParams.set("state", session.state);
     }
-    await this.store.deleteSession(mcpCode);
+    await this.store.deleteSession(mcpCode).catch(signInStoreUnavailable);
     logAuthEvent("consent_denied", session.clientId, { redirectHost: redirectHostForLog(session.redirectUri) });
     return redirectUrl.toString();
   }
@@ -549,6 +552,7 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     const requestedAt = Date.now();
     const renewal = await this.renewPlatformTokens(record.platformRefreshToken, client.client_id, "refresh");
     if (renewal.kind === "unavailable") {
+      if (renewal.clientIdMismatch) throw new ServerError("Platform token refresh unavailable, please sign in again");
       throw new TemporarilyUnavailableError("Platform token refresh unavailable, please retry");
     }
     if (renewal.kind === "rejected") {
@@ -565,6 +569,11 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
         client.client_id,
         record.platformRefreshToken,
       );
+      // A tool call on another server instance spent the token and has not stored its result yet: the grant is alive.
+      if (await this.store.isRenewedInPlace(grantId)) {
+        logAuthEvent("refresh_already_in_progress", client.client_id);
+        throw new TemporarilyUnavailableError("Token refresh already in progress, please retry");
+      }
       logAuthEvent("refresh_platform_token_revoked", client.client_id, { path: "refresh", reason: renewal.reason });
       throw new InvalidGrantError("Refresh token is no longer valid");
     }
@@ -889,8 +898,9 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
   private async doRenewInPlace(token: string, record: TokenRecord): Promise<AuthInfo> {
     const grantId = record.grantId ?? token;
     // Record an active in-place renewal lease on grant-state:{grantId} so a losing concurrent
-    // instance cannot tombstone the grant family before our update persists.
-    const inPlaceClaimId = await this.store.beginInPlaceRenewal(grantId, REFRESH_LOCK_SECONDS).catch(() => null);
+    // instance cannot tombstone the grant family before our update persists. A store that is down stops the
+    // renewal here, before it spends the single-use platform refresh token.
+    const inPlaceClaimId = await this.store.beginInPlaceRenewal(grantId, REFRESH_LOCK_SECONDS);
     try {
       if (record.platformRefreshToken) {
         const renewal = await this.renewPlatformTokens(record.platformRefreshToken, record.clientId, "in_place");
@@ -995,7 +1005,9 @@ export class ElnoraOAuthProvider implements OAuthServerProvider {
     } catch (error) {
       const failure = classifyPlatformTokenFailure(error);
       logAuthEvent("platform_token_refresh_failed", clientId, { path, outcome: failure.kind, ...failure.details });
-      return failure.kind === "rejected" ? { kind: "rejected", reason: failure.details.reason } : { kind: "unavailable" };
+      return failure.kind === "rejected"
+        ? { kind: "rejected", reason: failure.details.reason }
+        : { kind: "unavailable", clientIdMismatch: failure.details.platformError === PLATFORM_CLIENT_ID_MISMATCH };
     }
   }
 

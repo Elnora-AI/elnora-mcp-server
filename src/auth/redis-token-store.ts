@@ -874,6 +874,11 @@ export class RedisTokenStore implements TokenStore {
     );
   }
 
+  async isRenewedInPlace(grantId: string): Promise<boolean> {
+    const state = parseGrantState(await this.redis.get(`${PREFIX_GRANT_STATE}${grantId}`));
+    return Object.values(state?.inPlaceOwners ?? {}).some((exp) => Date.now() < exp);
+  }
+
   private async restoreRefreshClaim(refreshToken: string, claimId: string, oldAccessToken: string): Promise<boolean> {
     const result = await this.redis.call(
       "EVAL",

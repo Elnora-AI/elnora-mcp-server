@@ -115,7 +115,7 @@ export function registerTaskTools(
     "elnora_tasks_get",
     {
       title: "elnora_tasks_get",
-      description: "Get details of a specific task (omits messages unless caller has messages:read and includeMessages is true). isRunning is true while the agent or its helpers work, and false while it waits for a person.",
+      description: "Get details of a specific task (omits messages unless caller has messages:read and includeMessages is true). isRunning is true while the agent or its helpers work, and false while it waits for a person. compact=false adds each run's usage and activity to the messages.",
       inputSchema: {
         taskId: z.string().uuid().describe("Task UUID"),
         includeMessages: z.boolean().default(false).describe("Include embedded messages (requires messages:read; default false to save tokens)"),

@@ -64,6 +64,8 @@ describe("checkToolScopes", () => {
     ["elnora_files_promote", undefined, "files"],
     ["elnora_files_fork", undefined, "files"],
     ["elnora_files_copy", undefined, "files"],
+    ["elnora_files_workingCopy", undefined, "files"],
+    ["elnora_files_commit", undefined, "files"],
     ["elnora_folders_rename", undefined, "files"],
     ["elnora_folders_move", undefined, "files"],
     ["elnora_folders_copy", undefined, "files"],

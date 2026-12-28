@@ -21,7 +21,7 @@ export const OUTPUT_OPTIONS_SCHEMA = {
 };
 
 /** Say that something was left out or does not apply yet. The `fields` option never removes them. */
-const MARKER_FIELDS = ["truncated", "truncatedFields", "hint", "childrenNotLoaded", "depthLimited", "rateLimited", "pendingApproval"];
+const MARKER_FIELDS = ["truncated", "truncatedFields", "hint", "childrenNotLoaded", "messagesOmitted", "depthLimited", "rateLimited", "pendingApproval"];
 
 const PAGE_FIELDS = ["page", "pageSize", "totalCount", "totalPages", "hasNextPage", "nextCursor", "hasMore"];
 

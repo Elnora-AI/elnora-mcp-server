@@ -232,6 +232,10 @@ export class InMemoryTokenStore implements TokenStore {
     }
   }
 
+  async isRenewedInPlace(grantId: string): Promise<boolean> {
+    return Object.values(this.grantStates.get(grantId)?.inPlaceOwners ?? {}).some((exp) => Date.now() < exp);
+  }
+
   // --- Grant family revocation & atomic rotation ---
   async markGrantRevoked(grantId: string, ttlSeconds: number): Promise<void> {
     this.setGrantState(grantId, { revoked: true }, ttlSeconds);

@@ -149,6 +149,15 @@ describe("elnora_tasks_get", () => {
     expect(JSON.parse(result.content[0].text)).toEqual({ id: TASK_ID, messageCount: 4, messagesOmitted: true });
   });
 
+  it("says so also when the caller names the fields to keep", async () => {
+    const { client, invoke } = makeServerWithSpyClient();
+    client.get.mockResolvedValue({ id: TASK_ID, title: "Plate", messages: [] });
+
+    const result = await invoke("elnora_tasks_get", { taskId: TASK_ID, includeMessages: false, fields: "id,messages" });
+
+    expect(JSON.parse(result.content[0].text)).toEqual({ id: TASK_ID, messagesOmitted: true });
+  });
+
   it("a task with a long conversation keeps the newest message", async () => {
     const { client, invoke } = makeServerWithSpyClient();
     client.get.mockResolvedValue({ id: TASK_ID, title: "Long", isRunning: false, messages: makeMessages(50, 5_000) });

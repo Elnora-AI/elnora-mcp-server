@@ -341,7 +341,6 @@ describe("refresh when the platform cannot renew right now", () => {
     ["a 400 without an OAuth error", httpError(400, { title: "Bad Request", status: 400 })],
     ["an unsupported grant type", httpError(400, { error: "unsupported_grant_type" })],
     ["refused client credentials", httpError(401, { error: "invalid_client", error_description: "Invalid client_secret." })],
-    ["a client id that does not match", rejectedRefresh("Client ID mismatch.")],
     ["a platform fault", httpError(500, { error: "server_error", error_description: "The token request could not be completed." })],
     ["a known description on a 401", httpError(401, { error: "invalid_grant", error_description: "Invalid refresh token." })],
     ["a known description with another error code", httpError(400, { error: "invalid_request", error_description: "Invalid refresh token." })],
@@ -354,6 +353,15 @@ describe("refresh when the platform cannot renew right now", () => {
 
     const retried = await provider.exchangeRefreshToken(client, tokens.refresh_token!);
     expect(await provider.getPlatformToken(retried.access_token)).toBe("platform-access-2");
+  });
+
+  it("returns a server error, which opens a new sign-in, and keeps the grant when the platform reports a client id that does not match", async () => {
+    const { client, tokens } = await signIn();
+    platform.failNext(rejectedRefresh("Client ID mismatch."));
+
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(ServerError);
+    expect(await grantExists(tokens.access_token, tokens.refresh_token!)).toBe(true);
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).resolves.toBeDefined();
   });
 
   it.each([
@@ -668,6 +676,29 @@ describe("concurrent use of one grant", () => {
     await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).resolves.toBeDefined();
   });
 
+  it("asks a refresh to retry while another instance stores the renewal that used the same token", async () => {
+    const { client, tokens } = await signIn();
+    const otherInstance = new ElnoraOAuthProvider(config, store, new InMemoryClientsStore());
+    platform.expireAccessTokens();
+    let storeRenewal!: () => void;
+    const renewed = new Promise<void>((resolve) => {
+      const update = store.updateTokenRecordIfExists.bind(store);
+      vi.spyOn(store, "updateTokenRecordIfExists").mockImplementationOnce(async (...args) => {
+        resolve();
+        await new Promise<void>((r) => (storeRenewal = r));
+        return update(...args);
+      });
+    });
+    const toolCall = provider.verifyAccessToken(tokens.access_token);
+    await renewed;
+
+    await expect(otherInstance.exchangeRefreshToken(client, tokens.refresh_token!)).rejects.toBeInstanceOf(TemporarilyUnavailableError);
+
+    storeRenewal();
+    await expect(toolCall).resolves.toMatchObject({ token: tokens.access_token });
+    await expect(otherInstance.exchangeRefreshToken(client, tokens.refresh_token!)).resolves.toBeDefined();
+  });
+
   it("never tombstones the grant when another instance advances platformRefreshToken right before revokeRejectedGrant", async () => {
     const { client, tokens } = await signIn();
     const otherInstance = new ElnoraOAuthProvider(config, store, new InMemoryClientsStore());
@@ -772,6 +803,19 @@ describe("in-place renewal on the /mcp path", () => {
 
     await expect(provider.verifyAccessToken(tokens.access_token)).rejects.toBeInstanceOf(ServerError);
     expect(await grantExists(tokens.access_token, tokens.refresh_token!)).toBe(true);
+  });
+
+  it("does not spend the platform refresh token when the store is down, so the session works afterwards", async () => {
+    const { client, tokens } = await signIn();
+    platform.expireAccessTokens();
+    const outage = new Error("Connection is closed.");
+    vi.spyOn(store, "beginInPlaceRenewal").mockRejectedValueOnce(outage);
+    vi.spyOn(store, "updateTokenRecordIfExists").mockRejectedValueOnce(outage);
+
+    await expect(provider.verifyAccessToken(tokens.access_token)).rejects.toThrow("Connection is closed.");
+    expect(platform.presentedRefreshTokens()).toEqual([]);
+    vi.restoreAllMocks();
+    await expect(provider.exchangeRefreshToken(client, tokens.refresh_token!)).resolves.toBeDefined();
   });
 
   it("leaves the access token's expiry unchanged", async () => {
