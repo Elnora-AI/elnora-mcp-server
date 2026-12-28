@@ -5,6 +5,17 @@ All notable changes to the Elnora MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [2.0.0](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.14...mcp-server-v2.0.0) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* tools for routines, skills, sources, connections, usage and more, and a stricter sign-in ([#479](https://github.com/Elnora-AI/elnora-mcp-server/issues/479))
+
+### Features
+
+* tools for routines, skills, sources, connections, usage and more, and a stricter sign-in ([#479](https://github.com/Elnora-AI/elnora-mcp-server/issues/479)) ([ad6d23e](https://github.com/Elnora-AI/elnora-mcp-server/commit/ad6d23ebfe291e62975cde1ddd932daf503bf039))
+
 ## [1.8.14](https://github.com/Elnora-AI/elnora-mcp-server/compare/mcp-server-v1.8.13...mcp-server-v1.8.14) (2026-12-25)
 
 
